@@ -2387,6 +2387,9 @@ function submitModal(e) {
     } else if (catLower === 'повернення парковки' || catLower === 'повернення за парковку') {
       isParkingRefund = true;
       isDebtRefund = false;
+    } else if (modal.mode === 'edit') {
+      isDebtRefund = false;
+      isParkingRefund = false;
     }
   }
 
@@ -2467,9 +2470,11 @@ function submitModal(e) {
     );
   } else if (modal.mode === 'edit') {
     const keepCreated = modal.tx.createdAt || modal.tx.plannedDate || dateStr;
+    const nextConfirmedAt = targetStatus === 'pending' ? null : (modal.tx.confirmedAt || dateStr);
     updateTransaction(modal.tx.id, {
       ...newFields,
       createdAt: keepCreated,
+      confirmedAt: nextConfirmedAt,
       initialAmount: (!modal.tx.parentPendingId && modal.tx.status === 'pending' && !transactions.some(c => c.parentPendingId === modal.tx.id)) ? amount : (modal.tx.initialAmount || amount)
     });
     showToast('✅ Зміни успішно збережено!');
@@ -2487,7 +2492,7 @@ function submitModal(e) {
         createdAt: lockedCreated,
         plannedDate: lockedCreated,
         category: category,
-        isJob: modal.tx.isJob || modal.tx.type === 'income',
+        isJob: modal.tx.isJob || (modal.tx.type === 'income' && !isParkingRefund && !isDebtRefund),
         comment: modal.tx.comment || comment || ''
       });
       const baseNote = comment || modal.tx.comment || '';
@@ -2515,7 +2520,7 @@ function submitModal(e) {
         createdAt: lockedCreated,
         plannedDate: lockedCreated,
         initialAmount: Math.max(lockedInitial, Math.round((prevChildrenSum + amount) * 100) / 100),
-        isJob: modal.tx.isJob || modal.tx.type === 'income',
+        isJob: modal.tx.isJob || (modal.tx.type === 'income' && !isParkingRefund && !isDebtRefund),
         jobLocation: modal.tx.jobLocation || '',
         jobDesc: modal.tx.jobDesc || '',
         comment: modal.tx.comment || comment || '',
@@ -2906,7 +2911,7 @@ function render() {
 
     const monthConfirmed = monthTx.filter(t => t.status !== 'pending');
     const monthPending = monthOffset === 0 ? transactions.filter(t => t.status === 'pending' && String(t.date || '').slice(0, 7) <= key) : monthTx.filter(t => t.status === 'pending');
-    const income = monthConfirmed.filter(t => t.type === 'income').reduce((s, t) => s + t.amount, 0);
+    const income = monthConfirmed.filter(t => t.type === 'income' && !isDebtRefundTx(t)).reduce((s, t) => s + t.amount, 0);
     const expense = monthConfirmed.filter(t => t.type === 'expense').reduce((s, t) => s + t.amount, 0);
     const saved = monthConfirmed.filter(t => t.type === 'save').reduce((s, t) => s + t.amount, 0);
     const taken = monthConfirmed.filter(t => t.type === 'take').reduce((s, t) => s + t.amount, 0);
@@ -2916,7 +2921,7 @@ function render() {
     const pendingExpMonth = monthPending.filter(t => t.type === 'expense').reduce((s, t) => s + t.amount, 0);
     const projectedAvailable = available + pendingIncMonth - pendingExpMonth;
 
-    const incomeGroups = groupSum(monthConfirmed.filter(t => t.type === 'income'));
+    const incomeGroups = groupSum(monthConfirmed.filter(t => t.type === 'income' && !isDebtRefundTx(t)));
     const expenseGroups = groupSum(monthConfirmed.filter(t => t.type === 'expense'));
     const maxIncomeCat = incomeGroups.length ? incomeGroups[0][1] : 0;
     const maxExpenseCat = expenseGroups.length ? expenseGroups[0][1] : 0;
@@ -3479,7 +3484,7 @@ function renderModal() {
             <label>Назва активу / проєкту</label>
             <input id="swap-target-name" name="target-name" type="text" placeholder="Наприклад: ${tInfo.presets[0]}" required autocomplete="off">
             <div class="chip-grid" style="margin-top:8px;">
-              ${tInfo.presets.map(p => `<button type="button" class="chip" style="padding:5px 10px; font-size:12px;" onclick="fillSwapPreset('${escapeHtml(p)}')">${escapeHtml(p)}</button>`).join('')}
+              ${tInfo.presets.map(p => `<button type="button" class="chip" style="padding:5px 10px; font-size:12px;" data-preset="${escapeHtml(p)}" onclick="fillSwapPreset(this.dataset.preset)">${escapeHtml(p)}</button>`).join('')}
             </div>
           </div>
           <div class="field">
@@ -3607,7 +3612,7 @@ function renderModal() {
             <label>Назва / Тікер</label>
             <input id="asset-name-input" name="asset-name" type="text" placeholder="Наприклад: ${tInfo.presets[0]}" required autocomplete="off">
             <div class="chip-grid" style="margin-top:8px;">
-              ${tInfo.presets.map(p => `<button type="button" class="chip" style="padding:5px 10px; font-size:12px;" onclick="fillAssetPreset('${escapeHtml(p)}')">${escapeHtml(p)}</button>`).join('')}
+              ${tInfo.presets.map(p => `<button type="button" class="chip" style="padding:5px 10px; font-size:12px;" data-preset="${escapeHtml(p)}" onclick="fillAssetPreset(this.dataset.preset)">${escapeHtml(p)}</button>`).join('')}
             </div>
           </div>
           <div style="display:flex; gap:10px;">
@@ -3897,11 +3902,12 @@ function renderModal() {
   `;
 
   if (modal.type === 'expense') {
+    const showAsDebtLabel = Boolean(modal.isDebt || (modal.tx && modal.tx.isDebt) || (!modal.isParking && !(modal.tx && modal.tx.isParking) && activeReimbTab === 'debt'));
     modalHtml += `
       <div class="field">
         <label class="field-checkbox">
           <input type="checkbox" name="is-parking-check" ${isReimbExpenseChecked ? 'checked' : ''}>
-          <span>${activeReimbTab === 'debt' ? '💸 Очікує повернення (борг)' : '🅿️ Очікує повернення (парковка)'}</span>
+          <span>${showAsDebtLabel ? '💸 Очікує повернення (борг)' : '🅿️ Очікує повернення (парковка)'}</span>
         </label>
       </div>
     `;
