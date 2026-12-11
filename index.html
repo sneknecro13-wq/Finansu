@@ -560,6 +560,7 @@ const BACKUP_URL_KEY = 'finance-backup-url-v1';
 const TG_KEY = 'finance-telegram-v1';
 const STARTING_BALANCE_KEY = 'finance-starting-balance-v1';
 const INVEST_START_KEY = 'finance-invest-starting-balance-v1';
+const GIFTS_KEY = 'finance-gifts-v1';
 
 const TG_ICON_SVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" style="vertical-align:-3px; margin-right:4px;" xmlns="http://www.w3.org/2000/svg"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm4.64 6.8c-.15 1.58-.8 5.42-1.13 7.19-.14.75-.42 1-.68 1.03-.58.05-1.02-.38-1.58-.75-.88-.58-1.38-.94-2.23-1.5-.99-.65-.35-1.01.22-1.59.15-.15 2.71-2.48 2.76-2.69a.2.2 0 00-.05-.18c-.06-.05-.14-.03-.21-.02-.09.02-1.49.95-4.22 2.79-.4.27-.76.41-1.08.4-.36-.01-1.04-.2-1.55-.37-.63-.2-1.12-.31-1.08-.66.02-.18.27-.36.75-.55 2.92-1.27 4.86-2.11 5.83-2.51 2.78-1.16 3.35-1.36 3.73-1.36.08 0 .27.02.39.12.1.08.13.19.14.27-.01.06.01.24 0 .38z" fill="#2AABEE"/></svg>`;
 
@@ -627,6 +628,8 @@ let transactions = [];
 let customCategories = { income: [], expense: [], save: [], take: [], invest_in: ['Інвестиції'], invest_out: ['Інвестиції'] };
 let investAssets = [];
 let investHistory = [];
+let gifts = [];
+let showGiftsBox = false;
 let startingBalance = 0;
 let investStartingBalance = 0;
 let monthOffset = 0;
@@ -746,6 +749,16 @@ async function loadData() {
     }
   } catch (e) { investStartingBalance = 0; }
 
+  try {
+    if (window.storage) {
+      const res = await window.storage.get(GIFTS_KEY, false);
+      gifts = res ? JSON.parse(res.value) : [];
+    } else {
+      const raw = localStorage.getItem(GIFTS_KEY);
+      gifts = raw ? JSON.parse(raw) : [];
+    }
+  } catch (e) { gifts = []; }
+
   let seeded = false;
   Object.keys(DEFAULT_CATS).forEach((type) => {
     const existing = customCategories[type] || [];
@@ -805,6 +818,15 @@ async function saveInvestments() {
       localStorage.setItem(INVEST_ASSETS_KEY, JSON.stringify(investAssets));
       localStorage.setItem(INVEST_HISTORY_KEY, JSON.stringify(investHistory));
     }
+  } catch (e) { console.error(e); }
+  scheduleCloudSync();
+  scheduleTelegramSync();
+}
+
+async function saveGifts() {
+  try {
+    if (window.storage) await window.storage.set(GIFTS_KEY, JSON.stringify(gifts), false);
+    else localStorage.setItem(GIFTS_KEY, JSON.stringify(gifts));
   } catch (e) { console.error(e); }
   scheduleCloudSync();
   scheduleTelegramSync();
@@ -904,7 +926,7 @@ async function cloudSyncNow() {
   try {
     await fetch(backupUrl, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ transactions, customCategories, categoryIcons, investAssets, investHistory, startingBalance, investStartingBalance, savedAt: new Date().toISOString() })
+      body: JSON.stringify({ transactions, customCategories, categoryIcons, investAssets, investHistory, gifts, startingBalance, investStartingBalance, savedAt: new Date().toISOString() })
     });
   } catch (e) { console.error(e); }
 }
@@ -945,7 +967,8 @@ async function restoreFromCloud() {
     if (parsed.categoryIcons) { categoryIcons = { ...DEFAULT_CATEGORY_ICONS, ...parsed.categoryIcons }; saveCategoryIcons(); }
     if (Array.isArray(parsed.investAssets)) investAssets = parsed.investAssets;
     if (Array.isArray(parsed.investHistory)) investHistory = parsed.investHistory;
-    saveData(); saveCategories(); saveInvestments(); render();
+    if (Array.isArray(parsed.gifts)) gifts = parsed.gifts;
+    saveData(); saveCategories(); saveInvestments(); saveGifts(); render();
     showToast('✅ Дані повністю відновлено з хмари!');
   } catch (e) { showToast('❌ Не вдалося завантажити дані з хмари'); }
 }
@@ -976,7 +999,7 @@ function scheduleTelegramSync() {
 async function telegramSyncNow() {
   if (!telegramConfig || !telegramConfig.token || !telegramConfig.chatId) return;
   try {
-    const payload = JSON.stringify({ transactions, customCategories, categoryIcons, investAssets, investHistory, startingBalance, investStartingBalance, savedAt: new Date().toISOString() }, null, 2);
+    const payload = JSON.stringify({ transactions, customCategories, categoryIcons, investAssets, investHistory, gifts, startingBalance, investStartingBalance, savedAt: new Date().toISOString() }, null, 2);
     const blob = new Blob([payload], { type: 'application/json' });
     const form = new FormData();
     form.append('chat_id', telegramConfig.chatId);
@@ -1348,6 +1371,55 @@ function toggleParkingHistory() {
 function toggleDebtHistory() {
   showDebtHistory = !showDebtHistory;
   render();
+}
+
+function toggleGiftsBox() {
+  showGiftsBox = !showGiftsBox;
+  render();
+}
+
+function openAddGiftModal() {
+  modal = { mode: 'gift_create' };
+  render();
+  setTimeout(() => {
+    const input = document.getElementById('gift-title-input');
+    if (input) input.focus();
+  }, 100);
+}
+
+function submitAddGift(e) {
+  e.preventDefault();
+  const form = e.target;
+  const title = form['gift-title'].value.trim();
+  const rawAmt = form['gift-amount'].value.trim().replace(',', '.').replace(/[^0-9.]/g, '');
+  const amount = parseFloat(rawAmt);
+  const unitNote = form['gift-unit'].value.trim();
+  const dateStr = form['gift-date'].value || toLocalDateString(new Date());
+
+  if (!title || !amount || amount <= 0) {
+    showToast('❌ Вкажіть назву та оціночну суму більше нуля');
+    return;
+  }
+
+  gifts.unshift({
+    id: 'gift_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
+    title,
+    initialAmount: amount,
+    remainingAmount: amount,
+    unitNote,
+    date: dateStr
+  });
+  saveGifts();
+  closeModal();
+  showToast(`🎁 «${title}» (${fmt(amount)} грн) збережено!`);
+}
+
+
+function deleteGiftItem(giftId) {
+  gifts = gifts.filter(g => g.id !== giftId);
+  saveGifts();
+  render();
+  showToast('🗑️ Запис видалено');
 }
 
 function toggleIncomeCats() {
@@ -2911,8 +2983,8 @@ function render() {
 
     const monthConfirmed = monthTx.filter(t => t.status !== 'pending');
     const monthPending = monthOffset === 0 ? transactions.filter(t => t.status === 'pending' && String(t.date || '').slice(0, 7) <= key) : monthTx.filter(t => t.status === 'pending');
-    const income = monthConfirmed.filter(t => t.type === 'income' && !isDebtRefundTx(t)).reduce((s, t) => s + t.amount, 0);
-    const expense = monthConfirmed.filter(t => t.type === 'expense').reduce((s, t) => s + t.amount, 0);
+    const income = monthConfirmed.filter(t => t.type === 'income' && !isDebtRefundTx(t) && !isParkingRefundTx(t)).reduce((s, t) => s + t.amount, 0);
+    const expense = monthConfirmed.filter(t => t.type === 'expense' && !isParkingExpenseTx(t) && !isDebtExpenseTx(t)).reduce((s, t) => s + t.amount, 0);
     const saved = monthConfirmed.filter(t => t.type === 'save').reduce((s, t) => s + t.amount, 0);
     const taken = monthConfirmed.filter(t => t.type === 'take').reduce((s, t) => s + t.amount, 0);
     const net = income - expense;
@@ -2921,8 +2993,8 @@ function render() {
     const pendingExpMonth = monthPending.filter(t => t.type === 'expense').reduce((s, t) => s + t.amount, 0);
     const projectedAvailable = available + pendingIncMonth - pendingExpMonth;
 
-    const incomeGroups = groupSum(monthConfirmed.filter(t => t.type === 'income' && !isDebtRefundTx(t)));
-    const expenseGroups = groupSum(monthConfirmed.filter(t => t.type === 'expense'));
+    const incomeGroups = groupSum(monthConfirmed.filter(t => t.type === 'income' && !isDebtRefundTx(t) && !isParkingRefundTx(t)));
+    const expenseGroups = groupSum(monthConfirmed.filter(t => t.type === 'expense' && !isParkingExpenseTx(t) && !isDebtExpenseTx(t)));
     const maxIncomeCat = incomeGroups.length ? incomeGroups[0][1] : 0;
     const maxExpenseCat = expenseGroups.length ? expenseGroups[0][1] : 0;
     
@@ -3053,6 +3125,36 @@ function render() {
       </section>
 
       <section class="list-section">
+        <button type="button" class="dropdown-header ${showGiftsBox ? 'open' : ''}" onclick="toggleGiftsBox()">
+          <div class="dropdown-title-wrap">
+            <span class="dropdown-title">🎁 Подарунки</span>
+            ${gifts.length ? `<span class="dropdown-count">(${gifts.length})</span>` : ''}
+          </div>
+          <div class="dropdown-right">
+            <span class="dropdown-sum" style="color:var(--accent)">${fmt(gifts.reduce((s, g) => s + Math.max(0, g.remainingAmount || 0), 0))} грн</span>
+            <span class="dropdown-chevron">▼</span>
+          </div>
+        </button>
+        ${showGiftsBox ? `
+          <div class="list-item" style="padding:10px 14px;">
+            ${gifts.length ? gifts.map(g => `
+              <div class="tx-row" style="cursor:default;">
+                <div class="tx-meta">
+                  <div class="tx-cat">🎁 ${escapeHtml(g.title)}</div>
+                  <div class="tx-date">${g.unitNote ? `${escapeHtml(g.unitNote)} • ` : ''}${escapeHtml(g.date)}</div>
+                </div>
+                <div class="tx-right">
+                  <div class="list-item-amount" style="color:var(--accent)">${fmt(g.remainingAmount)} грн</div>
+                  <button type="button" class="tx-btn" onclick="deleteGiftItem('${escapeHtml(g.id)}')" title="Видалити">✕</button>
+                </div>
+              </div>
+            `).join('') : '<div class="empty-state" style="padding:10px 0;">Поки порожньо (речі, техніка, сертифікати тощо)</div>'}
+            <button type="button" class="backup-btn" style="width:100%; margin-top:8px; color:var(--income); border-color:rgba(74,222,138,0.3);" onclick="openAddGiftModal()">+ Додати подарунок</button>
+          </div>
+        ` : ''}
+      </section>
+
+      <section class="list-section">
         <button type="button" class="dropdown-header ${showIncomeCats ? 'open' : ''}" onclick="toggleIncomeCats()">
           <div class="dropdown-title-wrap">
             <span class="dropdown-title">Доходи за місяць</span>
@@ -3145,7 +3247,7 @@ function render() {
 }
 
 function exportData() {
-  const payload = { transactions, customCategories, categoryIcons, investAssets, investHistory, startingBalance, investStartingBalance };
+  const payload = { transactions, customCategories, categoryIcons, investAssets, investHistory, gifts, startingBalance, investStartingBalance };
   const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
   const a = document.createElement('a'); a.href = url; a.download = `finance-backup-${toLocalDateString(new Date())}.json`;
   document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
@@ -3176,7 +3278,8 @@ function importData(event) {
       }
       if (Array.isArray(parsed.investAssets)) investAssets = parsed.investAssets;
       if (Array.isArray(parsed.investHistory)) investHistory = parsed.investHistory;
-      saveInvestments();
+      if (Array.isArray(parsed.gifts)) gifts = parsed.gifts;
+      saveInvestments(); saveGifts();
 
       render();
       showToast('✅ Дані успішно відновлено начисто!');
@@ -3186,6 +3289,42 @@ function importData(event) {
 }
 
 function renderModal() {
+  if (modal.mode === 'gift_create') {
+    return `
+    <div class="overlay" onclick="if(event.target===this) closeModal()">
+      <div class="sheet" style="max-width:400px;">
+        <h3 class="sheet-title">🎁 Новий подарунок</h3>
+        <p style="font-size:12.5px; color:var(--text-secondary); margin:-8px 0 14px;">
+          Негрошові подарунки та речі — фіксуються окремо, не змінюють баланс, доходи чи витрати.
+        </p>
+        <form onsubmit="submitAddGift(event)">
+          <div class="field">
+            <label>Що подарували</label>
+            <input id="gift-title-input" name="gift-title" type="text" placeholder="Наприклад: Набір інструментів" required autocomplete="off">
+          </div>
+          <div style="display:flex; gap:10px;">
+            <div class="field" style="flex:1;">
+              <label>Оцінка, грн</label>
+              <input name="gift-amount" type="text" inputmode="decimal" placeholder="3000" required autocomplete="off">
+            </div>
+            <div class="field" style="flex:0.8;">
+              <label>Кількість / опис</label>
+              <input name="gift-unit" type="text" placeholder="20 м / 1 шт" autocomplete="off">
+            </div>
+          </div>
+          <div class="field">
+            <label>Дата</label>
+            <input name="gift-date" type="date" value="${toLocalDateString(new Date())}" required>
+          </div>
+          <div class="sheet-actions">
+            <button type="button" class="btn btn-cancel" onclick="closeModal()">Скасувати</button>
+            <button type="submit" class="btn btn-confirm income">Зберегти</button>
+          </div>
+        </form>
+      </div>
+    </div>`;
+  }
+
   if (modal.mode === 'job_create') {
     const incomeCats = customCategories.income || ['Вишка', 'Шабашка'];
     const prioritizedCats = ['Вишка', 'Шабашка', ...incomeCats.filter(c => c !== 'Вишка' && c !== 'Шабашка')];
