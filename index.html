@@ -560,6 +560,7 @@ const BACKUP_URL_KEY = 'finance-backup-url-v1';
 const TG_KEY = 'finance-telegram-v1';
 const STARTING_BALANCE_KEY = 'finance-starting-balance-v1';
 const INVEST_START_KEY = 'finance-invest-starting-balance-v1';
+const USD_RATE_KEY = 'finance-usd-rate-v1';
 
 const TG_ICON_SVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" style="vertical-align:-3px; margin-right:4px;" xmlns="http://www.w3.org/2000/svg"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm4.64 6.8c-.15 1.58-.8 5.42-1.13 7.19-.14.75-.42 1-.68 1.03-.58.05-1.02-.38-1.58-.75-.88-.58-1.38-.94-2.23-1.5-.99-.65-.35-1.01.22-1.59.15-.15 2.71-2.48 2.76-2.69a.2.2 0 00-.05-.18c-.06-.05-.14-.03-.21-.02-.09.02-1.49.95-4.22 2.79-.4.27-.76.41-1.08.4-.36-.01-1.04-.2-1.55-.37-.63-.2-1.12-.31-1.08-.66.02-.18.27-.36.75-.55 2.92-1.27 4.86-2.11 5.83-2.51 2.78-1.16 3.35-1.36 3.73-1.36.08 0 .27.02.39.12.1.08.13.19.14.27-.01.06.01.24 0 .38z" fill="#2AABEE"/></svg>`;
 
@@ -629,6 +630,9 @@ let investAssets = [];
 let investHistory = [];
 let startingBalance = 0;
 let investStartingBalance = 0;
+let usdRate = 41.5;
+let usdRateMeta = { rate: 41.5, source: 'за замовчуванням', updatedAt: null };
+let usdRateLoading = false;
 let monthOffset = 0;
 let modal = null;
 let loaded = false;
@@ -659,6 +663,133 @@ function showToast(msg) {
 
 function fmt(n) {
   return Math.round(n || 0).toLocaleString('uk-UA');
+}
+
+function fmtUsd(n) {
+  const num = Number(n) || 0;
+  return num.toLocaleString('uk-UA', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' $';
+}
+
+function getAssetCurrency(a) {
+  return (a && a.currency === 'USD') ? 'USD' : 'UAH';
+}
+
+function valToUsd(val, currency) {
+  const n = Number(val) || 0;
+  if (currency === 'USD') return n;
+  return usdRate > 0 ? n / usdRate : 0;
+}
+
+function valToUah(val, currency) {
+  const n = Number(val) || 0;
+  if (currency === 'UAH') return n;
+  return n * (usdRate > 0 ? usdRate : 41.5);
+}
+
+async function saveUsdRate(meta) {
+  usdRate = meta.rate;
+  usdRateMeta = meta;
+  try {
+    if (window.storage) await window.storage.set(USD_RATE_KEY, JSON.stringify(meta), false);
+    else localStorage.setItem(USD_RATE_KEY, JSON.stringify(meta));
+  } catch (e) { console.error(e); }
+}
+
+async function loadUsdRate() {
+  try {
+    let raw = null;
+    if (window.storage) {
+      const res = await window.storage.get(USD_RATE_KEY, false);
+      raw = res ? res.value : null;
+    } else {
+      raw = localStorage.getItem(USD_RATE_KEY);
+    }
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.rate > 0) {
+        usdRate = parsed.rate;
+        usdRateMeta = parsed;
+      }
+    }
+  } catch (e) {}
+  fetchLiveUsdRate(false);
+}
+
+async function fetchLiveUsdRate(showMsg = true) {
+  if (usdRateLoading) return;
+  usdRateLoading = true;
+  if (showMsg && loaded) render();
+  try {
+    // 1. NBU official API (CORS-friendly)
+    const r1 = await fetch('https://bank.gov.ua/NBUStatService/v1/statdirectory/exchange?valcode=USD&json');
+    if (r1.ok) {
+      const d1 = await r1.json();
+      if (Array.isArray(d1) && d1[0] && d1[0].rate > 0) {
+        const rate = Math.round(d1[0].rate * 100) / 100;
+        await saveUsdRate({ rate, source: 'НБУ', updatedAt: new Date().toLocaleDateString('uk-UA') });
+        usdRateLoading = false;
+        if (loaded) { if (showMsg) showToast(`💵 Курс оновлено: 1 $ = ${rate.toFixed(2)} ₴ (НБУ)`); else render(); }
+        return;
+      }
+    }
+  } catch (e) {}
+
+  try {
+    // 2. Fallback: Monobank public API
+    const r2 = await fetch('https://api.monobank.ua/bank/currency');
+    if (r2.ok) {
+      const d2 = await r2.json();
+      const pair = Array.isArray(d2) ? d2.find(x => x.currencyCodeA === 840 && x.currencyCodeB === 980) : null;
+      const mRate = pair ? (pair.rateSell || pair.rateCross || pair.rateBuy) : 0;
+      if (mRate > 0) {
+        const rate = Math.round(mRate * 100) / 100;
+        await saveUsdRate({ rate, source: 'Mono', updatedAt: new Date().toLocaleDateString('uk-UA') });
+        usdRateLoading = false;
+        if (loaded) { if (showMsg) showToast(`💵 Курс оновлено: 1 $ = ${rate.toFixed(2)} ₴ (Mono)`); else render(); }
+        return;
+      }
+    }
+  } catch (e) {}
+
+  try {
+    // 3. Fallback: open.er-api.com
+    const r3 = await fetch('https://open.er-api.com/v6/latest/USD');
+    if (r3.ok) {
+      const d3 = await r3.json();
+      if (d3 && d3.rates && d3.rates.UAH > 0) {
+        const rate = Math.round(d3.rates.UAH * 100) / 100;
+        await saveUsdRate({ rate, source: 'ER-API', updatedAt: new Date().toLocaleDateString('uk-UA') });
+        usdRateLoading = false;
+        if (loaded) { if (showMsg) showToast(`💵 Курс оновлено: 1 $ = ${rate.toFixed(2)} ₴`); else render(); }
+        return;
+      }
+    }
+  } catch (e) {}
+
+  usdRateLoading = false;
+  if (loaded) {
+    if (showMsg) showToast('⚠️ Не вдалося оновити курс онлайн — використовується збережений');
+    else render();
+  }
+}
+
+function openUsdRateModal() {
+  modal = { mode: 'setup_usd_rate' };
+  render();
+  setTimeout(() => {
+    const inp = document.getElementById('usd-rate-input');
+    if (inp) { inp.focus(); inp.select(); }
+  }, 100);
+}
+
+async function submitUsdRate(e) {
+  e.preventDefault();
+  const raw = e.target.rate.value.trim().replace(',', '.').replace(/[^0-9.]/g, '');
+  const val = parseFloat(raw);
+  if (!val || val <= 0) { showToast('❌ Введіть коректний курс більше 0'); return; }
+  await saveUsdRate({ rate: Math.round(val * 100) / 100, source: 'вручну', updatedAt: new Date().toLocaleDateString('uk-UA') });
+  closeModal();
+  showToast(`💵 Курс збережено: 1 $ = ${usdRate.toFixed(2)} ₴`);
 }
 
 function currentMonthDate() {
@@ -1049,8 +1180,8 @@ function submitInvestStartingBalance(e) {
   const raw = e.target.amount.value.trim().replace(',', '.').replace(/[^0-9.]/g, '');
   const parsedAmount = Math.max(0, parseFloat(raw) || 0);
   const sim = validateSimulatedState(transactions, investAssets, investHistory, startingBalance, parsedAmount);
-  if (sim.investCash < 0) {
-    showToast(`❌ Помилка: вільний інвест-кеш стане ${fmt(sim.investCash)} грн`);
+  if (sim.investTotalInUah < 0) {
+    showToast(`❌ Помилка: сума заведених в інвестиції грн стане ${fmt(sim.investTotalInUah)} грн`);
     return;
   }
   saveInvestStartingBalance(parsedAmount);
@@ -1090,13 +1221,15 @@ function validateSimulatedState(proposedTx, proposedAssets = investAssets, propo
   const invIn = confirmed.filter(t => t.type === 'invest_in').reduce((s, t) => s + t.amount, 0);
   const invOut = confirmed.filter(t => t.type === 'invest_out').reduce((s, t) => s + t.amount, 0);
 
-  const boughtSum = proposedHistory.filter(h => h.action === 'buy').reduce((s, h) => s + h.amount, 0);
-  const soldSum = proposedHistory.filter(h => h.action === 'sell').reduce((s, h) => s + h.amount, 0);
+  const investTotalInUah = customInvestStart + invIn - invOut;
+  const boughtSumUah = proposedHistory.filter(h => h.action === 'buy').reduce((s, h) => s + (h.currency === 'USD' ? (h.uahAmount ?? h.amount * usdRate) : h.amount), 0);
+  const soldSumUah = proposedHistory.filter(h => h.action === 'sell').reduce((s, h) => s + (h.currency === 'USD' ? (h.uahAmount ?? h.amount * usdRate) : h.amount), 0);
 
   return {
     savings: sav - tak,
     wallet: customStart + inc - exp - sav + tak - invIn + invOut,
-    investCash: customInvestStart + invIn - invOut - boughtSum + soldSum
+    investTotalInUah,
+    investCash: investTotalInUah - boughtSumUah + soldSumUah
   };
 }
 
@@ -1182,8 +1315,8 @@ function executeDelete(id, returnToPending, parentPendingId) {
     closeModal();
     return;
   }
-  if (sim.investCash < 0) {
-    showToast(`❌ Неможливо видалити: вільний кеш в інвестиціях піде в мінус (${fmt(sim.investCash)} грн)`);
+  if (sim.investTotalInUah < 0) {
+    showToast(`❌ Неможливо видалити: баланс заведених в інвестиції грн стане відʼємним (${fmt(sim.investTotalInUah)} грн)`);
     closeModal();
     return;
   }
@@ -1989,7 +2122,7 @@ function submitInvestTransfer(e) {
   const sim = validateSimulatedState(tempTx);
 
   if (sim.wallet < 0) { showToast(`❌ Недостатньо коштів у гаманці (буде ${fmt(sim.wallet)} грн)`); return; }
-  if (sim.investCash < 0) { showToast(`❌ Недостатньо вільних коштів в інвестиціях (доступно ${fmt(validateSimulatedState(transactions).investCash)} грн)`); return; }
+  if (dir === 'invest_out' && sim.investTotalInUah < 0) { showToast(`❌ Не можна повернути більше, ніж заведено в інвестиції (${fmt(validateSimulatedState(transactions).investTotalInUah)} грн)`); return; }
 
   addTransaction({
     type: dir,
@@ -2034,26 +2167,29 @@ function submitBuyAsset(e) {
   const name = form['asset-name'].value.trim();
   const quantity = form['asset-qty'].value.trim();
   const rawAmount = form['asset-amount'].value.trim().replace(',', '.').replace(/[^0-9.]/g, '');
-  const amount = parseFloat(rawAmount);
+  const amountUsd = parseFloat(rawAmount);
+  const rawCurVal = form['asset-current-value'] ? form['asset-current-value'].value.trim().replace(',', '.').replace(/[^0-9.]/g, '') : '';
+  const curValUsd = rawCurVal !== '' ? parseFloat(rawCurVal) : amountUsd;
   const dateStr = form['asset-date'].value || toLocalDateString(new Date());
   const note = form['asset-note'].value.trim();
   const fromMainWallet = form['from-main-wallet'] ? form['from-main-wallet'].checked : false;
 
-  if (!name || !amount || amount <= 0) {
-    showToast('❌ Вкажіть назву активу та суму');
+  if (!name || !amountUsd || amountUsd <= 0) {
+    showToast('❌ Вкажіть назву активу та суму в $');
     return;
   }
+  const uahEquivalent = Math.round(amountUsd * usdRate);
 
   let proposedTx = [...transactions];
   if (fromMainWallet) {
     proposedTx.unshift({
       id: 'temp_inv_in',
       type: 'invest_in',
-      amount,
+      amount: uahEquivalent,
       category: 'Інвестиції',
       date: dateStr,
       status: 'confirmed',
-      comment: `Купівля ${name}`
+      comment: `Купівля ${name} (${fmtUsd(amountUsd)})`
     });
   }
 
@@ -2062,47 +2198,49 @@ function submitBuyAsset(e) {
     action: 'buy',
     assetName: name,
     assetType,
-    amount,
+    amount: amountUsd,
+    currency: 'USD',
+    uahAmount: uahEquivalent,
     pnl: 0,
     date: dateStr,
     note
   };
   const proposedHistory = [newHistoryItem, ...investHistory];
 
-  const sim = validateSimulatedState(proposedTx, investAssets, proposedHistory);
-  if (sim.wallet < 0) {
-    showToast(`❌ Недостатньо коштів в основному гаманці!`);
-    return;
-  }
-  if (sim.investCash < 0) {
-    showToast(`❌ Недостатньо вільних коштів в інвестиціях! Поставте галочку «Взяти з основного гаманця» або поповніть баланс.`);
-    return;
-  }
-
   if (fromMainWallet) {
+    const sim = validateSimulatedState(proposedTx, investAssets, proposedHistory);
+    if (sim.wallet < 0) {
+      showToast(`❌ Недостатньо коштів в основному гаманці (потрібно ≈ ${fmt(uahEquivalent)} грн)!`);
+      return;
+    }
     transactions.unshift({
       id: Date.now() + '-' + Math.random().toString(36).slice(2, 7),
       type: 'invest_in',
-      amount,
+      amount: uahEquivalent,
       category: 'Інвестиції',
       date: dateStr,
       status: 'confirmed',
-      comment: `Купівля ${name}`
+      comment: `Купівля ${name} (${fmtUsd(amountUsd)})`
     });
     saveData();
   }
 
   const mergeIfExists = form['merge-existing'] ? form['merge-existing'].checked : false;
   const existingAsset = mergeIfExists ? investAssets.find(a => (a.assetType || 'tokens') === assetType && (a.name || '').trim().toLowerCase() === name.toLowerCase()) : null;
+  const safeCurVal = (!isNaN(curValUsd) && curValUsd >= 0) ? curValUsd : amountUsd;
 
   if (existingAsset) {
     const oldQ = parseQtyNum(existingAsset.quantity);
     const addQ = parseQtyNum(quantity);
     const combinedQty = (!isNaN(oldQ) && !isNaN(addQ)) ? String(Math.round((oldQ + addQ) * 1000000) / 1000000) : (quantity || existingAsset.quantity);
+    const exCur = getAssetCurrency(existingAsset);
+    const exCostUsd = valToUsd(existingAsset.investedAmount, exCur);
+    const exValUsd = valToUsd(existingAsset.currentValue ?? existingAsset.investedAmount, exCur);
     investAssets = investAssets.map(a => a.id === existingAsset.id ? {
       ...a,
-      investedAmount: Math.round(((a.investedAmount || 0) + amount) * 100) / 100,
-      currentValue: Math.round(((a.currentValue ?? a.investedAmount ?? 0) + amount) * 100) / 100,
+      currency: 'USD',
+      investedAmount: Math.round((exCostUsd + amountUsd) * 100) / 100,
+      currentValue: Math.round((exValUsd + safeCurVal) * 100) / 100,
       quantity: combinedQty,
       date: dateStr,
       note: note ? (a.note ? a.note + '; ' + note : note) : a.note
@@ -2112,9 +2250,10 @@ function submitBuyAsset(e) {
       id: 'asset_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
       assetType,
       name,
+      currency: 'USD',
       quantity,
-      investedAmount: amount,
-      currentValue: amount,
+      investedAmount: Math.round(amountUsd * 100) / 100,
+      currentValue: Math.round(safeCurVal * 100) / 100,
       date: dateStr,
       note,
       isAllocPending: assetType === 'allocation'
@@ -2124,7 +2263,7 @@ function submitBuyAsset(e) {
   investHistory = proposedHistory;
   saveInvestments();
   closeModal();
-  showToast(`🪙 Актив «${name}» додано в портфель!`);
+  showToast(`🪙 Актив «${name}» (${fmtUsd(safeCurVal)}) додано в портфель!`);
 }
 
 function openUpdateAssetValueModal(assetId) {
@@ -2140,15 +2279,30 @@ function openUpdateAssetValueModal(assetId) {
 
 function submitUpdateAssetValue(e) {
   e.preventDefault();
+  if (!modal || !modal.asset) return;
+  const assetId = modal.asset.id;
+  const assetName = modal.asset.name;
   const raw = e.target.value.value.trim().replace(',', '.').replace(/[^0-9.]/g, '');
   const val = parseFloat(raw);
   if (isNaN(val) || val < 0) { showToast('❌ Введіть коректну вартість'); return; }
+  const rawCost = e.target.cost ? e.target.cost.value.trim().replace(',', '.').replace(/[^0-9.]/g, '') : '';
+  const costVal = rawCost !== '' ? parseFloat(rawCost) : NaN;
   const qty = e.target.quantity ? e.target.quantity.value.trim() : modal.asset.quantity;
 
-  investAssets = investAssets.map(a => a.id === modal.asset.id ? { ...a, currentValue: val, quantity: qty } : a);
+  investAssets = investAssets.map(a => {
+    if (a.id !== assetId) return a;
+    const nextCost = (!isNaN(costVal) && costVal >= 0) ? costVal : valToUsd(a.investedAmount, getAssetCurrency(a));
+    return {
+      ...a,
+      currency: 'USD',
+      investedAmount: Math.round(nextCost * 100) / 100,
+      currentValue: Math.round(val * 100) / 100,
+      quantity: qty
+    };
+  });
   saveInvestments();
   closeModal();
-  showToast(`📊 Оцінку «${modal.asset.name}» оновлено!`);
+  showToast(`📊 Оцінку «${assetName}» оновлено (${fmtUsd(val)})!`);
 }
 
 function openSellAssetModal(assetId) {
@@ -2166,43 +2320,50 @@ function submitSellAsset(e) {
   e.preventDefault();
   const form = e.target;
   const asset = modal.asset;
+  const assetCur = getAssetCurrency(asset);
+  const costUsd = valToUsd(asset.investedAmount, assetCur);
+  const curValUsd = valToUsd(asset.currentValue ?? asset.investedAmount, assetCur);
   const rawSell = form['sell-amount'].value.trim().replace(',', '.').replace(/[^0-9.]/g, '');
-  const sellAmount = parseFloat(rawSell);
+  const sellUsd = parseFloat(rawSell);
   const isFull = form['sell-mode'].value === 'full';
   const dateStr = form['sell-date'].value || toLocalDateString(new Date());
   const withdrawToMain = form['withdraw-to-main'] ? form['withdraw-to-main'].checked : false;
 
-  if (!sellAmount || sellAmount <= 0) { showToast('❌ Введіть суму продажу'); return; }
+  if (!sellUsd || sellUsd <= 0) { showToast('❌ Введіть суму продажу в $'); return; }
 
-  let costBasisSold = asset.investedAmount;
+  let costBasisSoldUsd = costUsd;
   if (!isFull) {
     const rawRemainCost = form['remain-cost'].value.trim().replace(',', '.').replace(/[^0-9.]/g, '');
-    const remainCost = parseFloat(rawRemainCost);
-    if (isNaN(remainCost) || remainCost < 0 || remainCost > asset.investedAmount) {
-      showToast('❌ Вкажіть коректний залишок вкладення');
+    const remainCostUsd = parseFloat(rawRemainCost);
+    if (isNaN(remainCostUsd) || remainCostUsd < 0 || remainCostUsd > costUsd + 0.01) {
+      showToast('❌ Вкажіть коректний залишок вкладення в $');
       return;
     }
-    costBasisSold = Math.round((asset.investedAmount - remainCost) * 100) / 100;
-    const newCurrent = Math.max(0, Math.round((asset.currentValue - sellAmount) * 100) / 100);
+    costBasisSoldUsd = Math.round((costUsd - remainCostUsd) * 100) / 100;
+    const newCurrentUsd = Math.max(0, Math.round((curValUsd - sellUsd) * 100) / 100);
     const remainQty = form['remain-qty'] ? form['remain-qty'].value.trim() : asset.quantity;
     investAssets = investAssets.map(a => a.id === asset.id ? {
       ...a,
-      investedAmount: remainCost,
-      currentValue: newCurrent || remainCost,
+      currency: 'USD',
+      investedAmount: Math.round(remainCostUsd * 100) / 100,
+      currentValue: Math.round((newCurrentUsd || remainCostUsd) * 100) / 100,
       quantity: remainQty
     } : a);
   } else {
     investAssets = investAssets.filter(a => a.id !== asset.id);
   }
 
-  const pnl = Math.round((sellAmount - costBasisSold) * 100) / 100;
+  const pnlUsd = Math.round((sellUsd - costBasisSoldUsd) * 100) / 100;
+  const sellUah = Math.round(sellUsd * usdRate);
   investHistory.unshift({
     id: 'ih_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
     action: 'sell',
     assetName: asset.name,
     assetType: asset.assetType,
-    amount: sellAmount,
-    pnl: pnl,
+    amount: sellUsd,
+    currency: 'USD',
+    uahAmount: sellUah,
+    pnl: pnlUsd,
     date: dateStr,
     note: isFull ? 'Повний продаж' : 'Частковий продаж'
   });
@@ -2212,18 +2373,18 @@ function submitSellAsset(e) {
     transactions.unshift({
       id: Date.now() + '-' + Math.random().toString(36).slice(2, 7),
       type: 'invest_out',
-      amount: sellAmount,
+      amount: sellUah,
       category: 'Інвестиції',
       date: dateStr,
       status: 'confirmed',
-      comment: `Продаж ${asset.name}`
+      comment: `Продаж ${asset.name} (${fmtUsd(sellUsd)})`
     });
     saveData();
   }
 
   closeModal();
-  const pnlTxt = pnl >= 0 ? `+${fmt(pnl)} грн прибутку` : `${fmt(pnl)} грн збитку`;
-  showToast(withdrawToMain ? `💰 Продано (${pnlTxt}) та виведено в гаманець!` : `💰 Продано (${pnlTxt})! Кошти в інвест-кеші.`);
+  const pnlTxt = pnlUsd >= 0 ? `+${fmtUsd(pnlUsd)} прибутку` : `${fmtUsd(pnlUsd)} збитку`;
+  showToast(withdrawToMain ? `💰 Продано (${pnlTxt}) та виведено ≈ ${fmt(sellUah)} грн!` : `💰 Продано (${pnlTxt})!`);
 }
 
 function openDeleteAssetModal(assetId) {
@@ -2254,7 +2415,7 @@ function executeDeleteAsset(assetId) {
   }
   saveInvestments();
   closeModal();
-  showToast(`🗑️ Актив «${asset.name}» видалено, кошти повернено в інвест-кеш`);
+  showToast(`🗑️ Актив «${asset.name}» видалено`);
 }
 
 function toggleInvestHistory() {
@@ -2437,7 +2598,7 @@ function submitModal(e) {
   const sim = validateSimulatedState(proposedTx);
   if (sim.savings < 0) { showToast(`❌ Відхилено: Скарбничка піде в мінус (${fmt(sim.savings)} грн)`); return; }
   if (sim.wallet < 0) { showToast(`❌ Відхилено: Гаманець піде в мінус (${fmt(sim.wallet)} грн)`); return; }
-  if (sim.investCash < 0) { showToast(`❌ Відхилено: Вільний кеш інвестицій піде в мінус (${fmt(sim.investCash)} грн)`); return; }
+  if (sim.investTotalInUah < 0) { showToast(`❌ Відхилено: Сума заведених в інвестиції грн піде в мінус (${fmt(sim.investTotalInUah)} грн)`); return; }
 
   const currentCats = customCategories[modal.type] || [];
   if (!currentCats.some(c => c.toLowerCase() === category.toLowerCase())) {
@@ -2534,45 +2695,61 @@ function submitModal(e) {
 }
 
 function renderInvestTab(simState) {
-  const investCash = simState.investCash;
-  const totalInvestedCost = investAssets.reduce((s, a) => s + (a.investedAmount || 0), 0);
-  const totalAssetsVal = investAssets.reduce((s, a) => s + (a.currentValue ?? a.investedAmount ?? 0), 0);
-  const totalPortfolio = investCash + totalAssetsVal;
-  const unrealizedPnl = totalAssetsVal - totalInvestedCost;
-  const unrealizedPct = totalInvestedCost > 0 ? Math.round((unrealizedPnl / totalInvestedCost) * 1000) / 10 : 0;
-  const realizedPnl = investHistory.filter(h => h.action === 'sell').reduce((s, h) => s + (h.pnl || 0), 0);
+  const totalInUah = simState.investTotalInUah;
+  const totalInUsdApprox = usdRate > 0 ? totalInUah / usdRate : 0;
 
-  const pnlClass = unrealizedPnl > 0 ? 'pos' : (unrealizedPnl < 0 ? 'neg' : 'flat');
-  const pnlSign = unrealizedPnl > 0 ? '+' : '';
+  const totalCostUsd = investAssets.reduce((s, a) => s + valToUsd(a.investedAmount, getAssetCurrency(a)), 0);
+  const totalAssetsUsd = investAssets.reduce((s, a) => s + valToUsd(a.currentValue ?? a.investedAmount, getAssetCurrency(a)), 0);
+  const totalAssetsUah = totalAssetsUsd * usdRate;
+
+  const unrealizedPnlUsd = totalAssetsUsd - totalCostUsd;
+  const unrealizedPct = totalCostUsd > 0 ? Math.round((unrealizedPnlUsd / totalCostUsd) * 1000) / 10 : 0;
+  const realizedPnlUsd = investHistory.filter(h => h.action === 'sell').reduce((s, h) => s + valToUsd(h.pnl || 0, h.currency === 'USD' ? 'USD' : 'UAH'), 0);
+
+  const pnlClass = unrealizedPnlUsd > 0.005 ? 'pos' : (unrealizedPnlUsd < -0.005 ? 'neg' : 'flat');
+  const pnlSign = unrealizedPnlUsd > 0 ? '+' : '';
 
   const byType = {};
   investAssets.forEach(a => {
     const t = a.assetType || 'tokens';
-    byType[t] = (byType[t] || 0) + (a.currentValue ?? a.investedAmount ?? 0);
+    byType[t] = (byType[t] || 0) + valToUsd(a.currentValue ?? a.investedAmount, getAssetCurrency(a));
   });
+
+  const rateText = `1 $ = ${usdRate.toFixed(2)} ₴`;
 
   let html = `
     <div class="invest-hero">
-      <div class="summary-label">Всього в інвестиціях</div>
-      <div class="invest-total">${fmt(totalPortfolio)} грн</div>
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:2px;">
+        <div class="summary-label" style="margin:0;">Портфель зараз (USD)</div>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <button type="button" class="chip" style="padding:3px 9px; font-size:11.5px;" onclick="openUsdRateModal()" title="Змінити курс вручну">
+            ${escapeHtml(rateText)} <span style="color:var(--text-tertiary)">(${escapeHtml(usdRateMeta.source)})</span>
+          </button>
+          <button type="button" class="chip" style="padding:3px 8px; font-size:12px;" onclick="fetchLiveUsdRate(true)" title="Оновити курс онлайн">${usdRateLoading ? '⏳' : '↻'}</button>
+        </div>
+      </div>
+      <div class="invest-total">${fmtUsd(totalAssetsUsd)}</div>
+      <div style="font-size:13.5px; color:var(--text-secondary); margin:-4px 0 10px;">≈ ${fmt(totalAssetsUah)} грн за поточним курсом</div>
       <div class="invest-pnl-badge ${pnlClass}">
-        ${pnlSign}${fmt(unrealizedPnl)} грн (${pnlSign}${unrealizedPct}%) за відкритими активами
+        ${pnlSign}${fmtUsd(unrealizedPnlUsd)} (${pnlSign}${unrealizedPct}%) за відкритими активами
       </div>
       <div class="split-row">
         <div class="split-col">
-          <div class="summary-label">Вільний кеш</div>
-          <div class="split-value" style="color:var(--save)">${fmt(investCash)} грн</div>
+          <div class="summary-label">Заведено з гаманця</div>
+          <div class="split-value" style="color:var(--save)">${fmt(totalInUah)} грн</div>
+          <div style="font-size:11.5px; color:var(--text-tertiary); margin-top:2px;">≈ ${fmtUsd(totalInUsdApprox)}</div>
         </div>
         <div class="split-col">
-          <div class="summary-label">В активах</div>
-          <div class="split-value" style="color:var(--accent)">${fmt(totalAssetsVal)} грн</div>
+          <div class="summary-label">Вкладено в активи</div>
+          <div class="split-value" style="color:var(--accent)">${fmtUsd(totalCostUsd)}</div>
+          <div style="font-size:11.5px; color:var(--text-tertiary); margin-top:2px;">≈ ${fmt(totalCostUsd * usdRate)} грн</div>
         </div>
       </div>
-      ${realizedPnl !== 0 ? `
+      ${Math.abs(realizedPnlUsd) >= 0.01 ? `
         <div class="divider"></div>
         <div class="saved-row">
-          <div class="summary-label" style="margin-bottom:0">Зафіксовано прибутку з продажів</div>
-          <div class="saved-value" style="color:${realizedPnl >= 0 ? 'var(--income)' : 'var(--expense)'}">${realizedPnl >= 0 ? '+' : ''}${fmt(realizedPnl)} грн</div>
+          <div class="summary-label" style="margin-bottom:0">Зафіксовано з продажів</div>
+          <div class="saved-value" style="color:${realizedPnlUsd >= 0 ? 'var(--income)' : 'var(--expense)'}">${realizedPnlUsd >= 0 ? '+' : ''}${fmtUsd(realizedPnlUsd)}</div>
         </div>
       ` : ''}
     </div>
@@ -2582,20 +2759,20 @@ function renderInvestTab(simState) {
         <div class="action-icon plus">↗</div>
         <div>
           <div class="action-title">Поповнити</div>
-          <div style="font-size:11px; color:var(--text-secondary)">з основного гаманця</div>
+          <div style="font-size:11px; color:var(--text-secondary)">завести грн з гаманця</div>
         </div>
       </button>
       <button class="action-btn" onclick="openInvestTransferModal('invest_out')">
         <div class="action-icon take">↙</div>
         <div>
           <div class="action-title">Повернути</div>
-          <div style="font-size:11px; color:var(--text-secondary)">в основний гаманець</div>
+          <div style="font-size:11px; color:var(--text-secondary)">вивести грн в гаманець</div>
         </div>
       </button>
     </div>
 
     <button class="invest-buy-btn" onclick="openBuyAssetModal()">
-      <span>+ Купити актив (Токени, Акції, ОВДП...)</span>
+      <span>+ Купити / Додати актив ($)</span>
     </button>
 
     <section class="list-section">
@@ -2606,27 +2783,30 @@ function renderInvestTab(simState) {
   `;
 
   if (investAssets.length === 0) {
-    html += `<div class="empty-state">Поки що немає активів. Поповніть рахунок з основної вкладки або натисніть «+ Купити актив».</div>`;
+    html += `<div class="empty-state">Поки що немає активів. Натисніть «+ Купити / Додати актив ($)».</div>`;
   } else {
     html += investAssets.map(a => {
       const tInfo = investTypeInfo(a.assetType);
-      const cur = a.currentValue ?? a.investedAmount ?? 0;
-      const cost = a.investedAmount || 0;
-      const diff = cur - cost;
-      const pct = cost > 0 ? Math.round((diff / cost) * 1000) / 10 : 0;
-      const pCls = diff > 0 ? 'pos' : (diff < 0 ? 'neg' : 'flat');
-      const pSign = diff > 0 ? '+' : '';
+      const aCur = getAssetCurrency(a);
+      const curUsd = valToUsd(a.currentValue ?? a.investedAmount ?? 0, aCur);
+      const costUsd = valToUsd(a.investedAmount || 0, aCur);
+      const diffUsd = curUsd - costUsd;
+      const pct = costUsd > 0 ? Math.round((diffUsd / costUsd) * 1000) / 10 : 0;
+      const pCls = diffUsd > 0.005 ? 'pos' : (diffUsd < -0.005 ? 'neg' : 'flat');
+      const pSign = diffUsd > 0 ? '+' : '';
+      const curTag = aCur === 'UAH' ? ' <span style="font-size:10.5px; color:var(--accent);">(було в грн)</span>' : '';
       return `
         <div class="asset-card">
           <div class="asset-top">
             <div>
               <div class="asset-name">${tInfo.icon} ${escapeHtml(a.name)} ${a.quantity ? `<span style="font-size:13px; color:var(--accent); font-weight:600">(${escapeHtml(a.quantity)})</span>` : ''}</div>
-              <div class="asset-sub">${escapeHtml(tInfo.label)} ${a.isAllocPending ? '• <span style="color:var(--accent)">⏳ Заявка подана</span>' : ''} • Вкладено: ${fmt(cost)} грн • ${escapeHtml(a.date)}</div>
+              <div class="asset-sub">${escapeHtml(tInfo.label)} ${a.isAllocPending ? '• <span style="color:var(--accent)">⏳ Заявка подана</span>' : ''} • Вкладено: ${fmtUsd(costUsd)}${curTag} • ${escapeHtml(a.date)}</div>
               ${a.note ? `<div class="asset-sub" style="color:var(--text-tertiary)">${escapeHtml(a.note)}</div>` : ''}
             </div>
             <div>
-              <div class="asset-val">${fmt(cur)} грн</div>
-              <div class="asset-pnl ${pCls}">${pSign}${fmt(diff)} грн (${pSign}${pct}%)</div>
+              <div class="asset-val">${fmtUsd(curUsd)}</div>
+              <div style="font-size:11px; color:var(--text-tertiary); text-align:right;">≈ ${fmt(curUsd * usdRate)} грн</div>
+              <div class="asset-pnl ${pCls}">${pSign}${fmtUsd(diffUsd)} (${pSign}${pct}%)</div>
             </div>
           </div>
           <div class="asset-btns">
@@ -2647,16 +2827,16 @@ function renderInvestTab(simState) {
 
   if (Object.keys(byType).length > 0) {
     html += `<section class="list-section"><h2 class="section-title">Розподіл за типами</h2>`;
-    html += Object.entries(byType).sort((a, b) => b[1] - a[1]).map(([tId, val]) => {
+    html += Object.entries(byType).sort((a, b) => b[1] - a[1]).map(([tId, valUsd]) => {
       const tInfo = investTypeInfo(tId);
-      const pct = totalAssetsVal > 0 ? Math.round((val / totalAssetsVal) * 100) : 0;
+      const pct = totalAssetsUsd > 0 ? Math.round((valUsd / totalAssetsUsd) * 100) : 0;
       return `
         <div class="list-item">
           <div class="list-item-top">
             <div class="list-item-name">${tInfo.icon} ${escapeHtml(tInfo.label)}</div>
-            <div class="list-item-amount" style="color:var(--accent)">${fmt(val)} грн</div>
+            <div class="list-item-amount" style="color:var(--accent)">${fmtUsd(valUsd)}</div>
           </div>
-          <div class="pct-label">${pct}% від портфеля</div>
+          <div class="pct-label">${pct}% від портфеля • ≈ ${fmt(valUsd * usdRate)} грн</div>
           <div class="bar-track"><div class="bar-fill" style="background:var(--accent); width:${pct}%"></div></div>
         </div>
       `;
@@ -2683,7 +2863,9 @@ function renderInvestTab(simState) {
         const actionLabel = isSwap ? 'Обмін' : (isBuy ? 'Купівля' : 'Продаж');
         const amtCls = isSwap ? 'pending' : (isBuy ? 'expense' : 'income');
         const amtSign = isSwap ? '🔄 ' : (isBuy ? '−' : '+');
-        const pnlBadge = !isBuy && !isSwap && h.pnl !== 0 ? ` <span style="font-size:11.5px; color:${h.pnl >= 0 ? 'var(--income)' : 'var(--expense)'}">(${h.pnl >= 0 ? '+' : ''}${fmt(h.pnl)} грн)</span>` : '';
+        const isUsd = h.currency === 'USD';
+        const amtText = isUsd ? fmtUsd(h.amount) : `${fmt(h.amount)} грн`;
+        const pnlBadge = !isBuy && !isSwap && h.pnl !== 0 ? ` <span style="font-size:11.5px; color:${h.pnl >= 0 ? 'var(--income)' : 'var(--expense)'}">(${h.pnl >= 0 ? '+' : ''}${isUsd ? fmtUsd(h.pnl) : fmt(h.pnl) + ' грн'})</span>` : '';
         return `
           <div class="tx-row" style="cursor:default;">
             <div class="tx-meta">
@@ -2691,7 +2873,7 @@ function renderInvestTab(simState) {
               <div class="tx-date">${escapeHtml(h.date)} ${h.note ? `• ${escapeHtml(h.note)}` : ''}</div>
             </div>
             <div class="tx-right">
-              <div class="list-item-amount ${amtCls}">${amtSign}${fmt(h.amount)} грн</div>
+              <div class="list-item-amount ${amtCls}">${amtSign}${amtText}</div>
             </div>
           </div>
         `;
@@ -2703,7 +2885,7 @@ function renderInvestTab(simState) {
 
   html += `
     <div class="backup-row" style="margin-top:8px;">
-      <button class="backup-btn" onclick="setupInvestStartingBalance()">💰 Початковий баланс інвестицій: ${fmt(investStartingBalance)} грн</button>
+      <button class="backup-btn" onclick="setupInvestStartingBalance()">💰 Початково заведено грн: ${fmt(investStartingBalance)} грн</button>
     </div>
   `;
 
@@ -3186,6 +3368,31 @@ function importData(event) {
 }
 
 function renderModal() {
+  if (modal.mode === 'setup_usd_rate') {
+    return `
+    <div class="overlay" onclick="if(event.target===this) closeModal()">
+      <div class="sheet" style="max-width:380px;">
+        <h3 class="sheet-title">💵 Курс USD / UAH</h3>
+        <p style="font-size:13px; color:var(--text-secondary); margin:-8px 0 14px;">
+          Поточний: <b>1 $ = ${usdRate.toFixed(2)} ₴</b> (${escapeHtml(usdRateMeta.source)}${usdRateMeta.updatedAt ? `, ${escapeHtml(usdRateMeta.updatedAt)}` : ''}).
+        </p>
+        <form onsubmit="submitUsdRate(event)">
+          <div class="field">
+            <label>Курс долара, грн</label>
+            <input id="usd-rate-input" name="rate" type="text" inputmode="decimal" value="${usdRate.toFixed(2)}" required autocomplete="off">
+          </div>
+          <div style="margin-bottom:14px;">
+            <button type="button" class="backup-btn" style="width:100%; color:var(--accent); border-color:var(--accent);" onclick="closeModal(); fetchLiveUsdRate(true);">↻ Підтягнути актуальний курс онлайн</button>
+          </div>
+          <div class="sheet-actions">
+            <button type="button" class="btn btn-cancel" onclick="closeModal()">Скасувати</button>
+            <button type="submit" class="btn btn-confirm edit">Зберегти</button>
+          </div>
+        </form>
+      </div>
+    </div>`;
+  }
+
   if (modal.mode === 'job_create') {
     const incomeCats = customCategories.income || ['Вишка', 'Шабашка'];
     const prioritizedCats = ['Вишка', 'Шабашка', ...incomeCats.filter(c => c !== 'Вишка' && c !== 'Шабашка')];
@@ -3565,7 +3772,7 @@ function renderModal() {
       <div class="sheet">
         <h3 class="sheet-title">${isOut ? '↙ Повернути в основний гаманець' : '↗ Поповнити інвестиції'}</h3>
         <p style="font-size:13px; color:var(--text-secondary); margin:-8px 0 14px;">
-          ${isOut ? `Вільний кеш в інвестиціях: <b>${fmt(maxAvail)} грн</b>` : `Доступно в основному гаманці: <b>${fmt(maxAvail)} грн</b>`}
+          ${isOut ? `Заведено в інвестиції: <b>${fmt(sim.investTotalInUah)} грн</b> (≈ ${fmtUsd(sim.investTotalInUah / usdRate)})` : `Доступно в основному гаманці: <b>${fmt(maxAvail)} грн</b> (за курсом ${usdRate.toFixed(2)} ₴/$)`}
         </p>
         <form onsubmit="submitInvestTransfer(event)">
           <div class="field">
@@ -3617,18 +3824,22 @@ function renderModal() {
           </div>
           <div style="display:flex; gap:10px;">
             <div class="field" style="flex:1;">
-              <label>Сума вкладення, грн</label>
-              <input id="asset-amount-input" name="asset-amount" type="text" inputmode="decimal" placeholder="0" required autocomplete="off">
+              <label>Вкладено, $ (USD)</label>
+              <input id="asset-amount-input" name="asset-amount" type="text" inputmode="decimal" placeholder="0.00" required autocomplete="off">
             </div>
-            <div class="field" style="flex:0.8;">
-              <label>Кількість (необовʼязк.)</label>
-              <input name="asset-qty" type="text" placeholder="Напр: 150 шт">
+            <div class="field" style="flex:1;">
+              <label>Вартість зараз, $ (опц.)</label>
+              <input name="asset-current-value" type="text" inputmode="decimal" placeholder="як вкладено" autocomplete="off">
             </div>
           </div>
           <div class="field">
+            <label>Кількість (необовʼязково)</label>
+            <input name="asset-qty" type="text" placeholder="Напр: 3028 STRK">
+          </div>
+          <div class="field">
             <label class="field-checkbox">
-              <input type="checkbox" name="from-main-wallet" ${needMainDefault ? 'checked' : ''}>
-              <span>Взяти цю суму прямо з основного гаманця (вільний інвест-кеш: ${fmt(sim.investCash)} грн)</span>
+              <input type="checkbox" name="from-main-wallet">
+              <span>Списати еквівалент у грн з основного гаманця (курс ${usdRate.toFixed(2)} ₴/$)</span>
             </label>
           </div>
           <div class="field">
@@ -3656,17 +3867,24 @@ function renderModal() {
 
   if (modal.mode === 'invest_eval') {
     const a = modal.asset;
+    const aCur = getAssetCurrency(a);
+    const curUsd = Math.round(valToUsd(a.currentValue ?? a.investedAmount, aCur) * 100) / 100;
+    const costUsd = Math.round(valToUsd(a.investedAmount, aCur) * 100) / 100;
     return `
     <div class="overlay" onclick="if(event.target===this) closeModal()">
       <div class="sheet" style="max-width:400px;">
-        <h3 class="sheet-title">📊 Оновити оцінку: ${escapeHtml(a.name)}</h3>
+        <h3 class="sheet-title">📊 Оцінка в $: ${escapeHtml(a.name)}</h3>
         <p style="font-size:13px; color:var(--text-secondary); margin:-8px 0 14px;">
-          Вкладено: <b>${fmt(a.investedAmount)} грн</b>. Вкажіть, скільки актив коштує зараз (на основну вкладку це не впливає).
+          Курс: 1 $ = ${usdRate.toFixed(2)} ₴. Після збереження актив рахуватиметься в доларах.
         </p>
         <form onsubmit="submitUpdateAssetValue(event)">
           <div class="field">
-            <label>Поточна вартість, грн</label>
-            <input id="eval-value-input" name="value" type="text" inputmode="decimal" value="${a.currentValue ?? a.investedAmount}" required autocomplete="off">
+            <label>Поточна вартість, $ (USD)</label>
+            <input id="eval-value-input" name="value" type="text" inputmode="decimal" value="${curUsd}" required autocomplete="off">
+          </div>
+          <div class="field">
+            <label>Вкладено (собівартість), $ (USD)</label>
+            <input name="cost" type="text" inputmode="decimal" value="${costUsd}" autocomplete="off">
           </div>
           <div class="field">
             <label>Кількість</label>
@@ -3683,12 +3901,15 @@ function renderModal() {
 
   if (modal.mode === 'invest_sell') {
     const a = modal.asset;
+    const aCur = getAssetCurrency(a);
+    const curUsd = Math.round(valToUsd(a.currentValue ?? a.investedAmount, aCur) * 100) / 100;
+    const costUsd = Math.round(valToUsd(a.investedAmount, aCur) * 100) / 100;
     return `
     <div class="overlay" onclick="if(event.target===this) closeModal()">
       <div class="sheet">
         <h3 class="sheet-title">💰 Продати: ${escapeHtml(a.name)}</h3>
         <p style="font-size:13px; color:var(--text-secondary); margin:-8px 0 14px;">
-          Вкладено: <b>${fmt(a.investedAmount)} грн</b> • Оцінка: <b>${fmt(a.currentValue ?? a.investedAmount)} грн</b>
+          Вкладено: <b>${fmtUsd(costUsd)}</b> • Оцінка: <b>${fmtUsd(curUsd)}</b> (≈ ${fmt(curUsd * usdRate)} грн)
         </p>
         <form onsubmit="submitSellAsset(event)">
           <div class="field">
@@ -3699,13 +3920,13 @@ function renderModal() {
             </select>
           </div>
           <div class="field">
-            <label>Отримано коштів від продажу, грн</label>
-            <input id="sell-amount-input" name="sell-amount" type="text" inputmode="decimal" value="${a.currentValue ?? a.investedAmount}" required autocomplete="off">
+            <label>Отримано від продажу, $ (USD)</label>
+            <input id="sell-amount-input" name="sell-amount" type="text" inputmode="decimal" value="${curUsd}" required autocomplete="off">
           </div>
           <div id="partial-sell-box" style="display:none; background:var(--bg-elevated-2); padding:12px; border-radius:var(--radius-sm); border:1px solid var(--stroke); margin-bottom:14px;">
             <div class="field" style="margin-bottom:10px;">
-              <label>Скільки початкового вкладення ще залишається, грн</label>
-              <input name="remain-cost" type="text" inputmode="decimal" value="${Math.round(a.investedAmount / 2)}">
+              <label>Скільки початкового вкладення ще залишається, $</label>
+              <input name="remain-cost" type="text" inputmode="decimal" value="${(costUsd / 2).toFixed(2)}">
             </div>
             <div class="field" style="margin-bottom:0;">
               <label>Залишок кількості (необовʼязково)</label>
@@ -3962,7 +4183,7 @@ function renderModal() {
 
 function changeMonth(delta) { monthOffset += delta; render(); }
 
-loadData(); loadBackupUrl(); loadTelegramConfig();
+loadUsdRate(); loadData(); loadBackupUrl(); loadTelegramConfig();
 if ('serviceWorker' in navigator) { navigator.serviceWorker.register('./sw.js').catch(err => console.warn(err)); }
 </script>
 </body>
