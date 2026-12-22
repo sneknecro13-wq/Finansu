@@ -2927,6 +2927,257 @@ function submitBuyAsset(e) {
   showToast(`🪙 Актив «${name}» (${fmtUsd(safeCurVal)}) додано в портфель!`);
 }
 
+const COINGECKO_ID_MAP = {
+  BTC: 'bitcoin', ETH: 'ethereum', SOL: 'solana', SUI: 'sui',
+  STRK: 'starknet', TON: 'the-open-network', GRAM: 'the-open-network',
+  USDT: 'tether', USDC: 'usd-coin', DAI: 'dai', BNB: 'binancecoin',
+  XRP: 'ripple', ADA: 'cardano', DOGE: 'dogecoin', AVAX: 'avalanche-2',
+  DOT: 'polkadot', LINK: 'chainlink', ARB: 'arbitrum', OP: 'optimism',
+  APT: 'aptos', NEAR: 'near', ATOM: 'cosmos', LTC: 'litecoin', TRX: 'tron',
+  MATIC: 'polygon-ecosystem-token', POL: 'polygon-ecosystem-token',
+  PEPE: 'pepe', WIF: 'dogwifhat', NOT: 'notcoin', HYPE: 'hyperliquid',
+  AAVE: 'aave', UNI: 'uniswap', ENA: 'ethena', ONDO: 'ondo-finance',
+  ZRO: 'layerzero', ZK: 'zksync', WLD: 'worldcoin-wld', SEI: 'sei-network',
+  TIA: 'celestia', INJ: 'injective-protocol', RENDER: 'render-token',
+  FET: 'fetch-ai', JUP: 'jupiter-exchange-solana', PYTH: 'pyth-network',
+  TAO: 'bittensor', AERO: 'aerodrome-finance', EIGEN: 'eigenlayer',
+  SCR: 'scroll', MOVE: 'movement', BERA: 'berachain-bera',
+  KAITO: 'kaito', TRUMP: 'official-trump'
+};
+
+let investPricesLoading = false;
+
+function extractTokenSymbol(name) {
+  const s = String(name || '').trim();
+  if (!s) return '';
+  const paren = s.match(/\(([A-Za-z0-9._-]{2,12})\)/);
+  if (paren) return paren[1].toUpperCase();
+  const token = s.split(/[\s\/,]+/)[0].replace(/[^A-Za-z0-9]/g, '');
+  return token.toUpperCase();
+}
+
+function formatTokenPrice(p) {
+  const n = Number(p);
+  if (!isFinite(n) || n <= 0) return '$0.00';
+  if (n >= 1000) return '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (n >= 1) return '$' + n.toFixed(2);
+  if (n >= 0.01) return '$' + n.toFixed(4);
+  if (n >= 0.0001) return '$' + n.toFixed(6);
+  return '$' + n.toFixed(8).replace(/0+$/, '');
+}
+
+async function fetchFromBinance(symbol) {
+  if (!symbol || ['USDT', 'USDC', 'FDUSD', 'DAI'].includes(symbol)) return null;
+  const r = await fetch(`https://api.binance.com/api/v3/ticker/price?symbol=${encodeURIComponent(symbol)}USDT`);
+  if (!r.ok) return null;
+  const d = await r.json();
+  const price = parseFloat(d && d.price);
+  return price > 0 ? { price, source: 'Binance', symbol } : null;
+}
+
+async function fetchFromBybit(symbol) {
+  if (!symbol || ['USDT', 'USDC', 'FDUSD', 'DAI'].includes(symbol)) return null;
+  const r = await fetch(`https://api.bybit.com/v5/market/tickers?category=spot&symbol=${encodeURIComponent(symbol)}USDT`);
+  if (!r.ok) return null;
+  const d = await r.json();
+  const item = d && d.result && Array.isArray(d.result.list) ? d.result.list[0] : null;
+  const price = parseFloat(item && item.lastPrice);
+  return price > 0 ? { price, source: 'Bybit', symbol } : null;
+}
+
+async function fetchCoinGeckoSimpleByIds(ids) {
+  const uniq = [...new Set(ids.filter(Boolean))];
+  if (!uniq.length) return {};
+  const r = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(uniq.join(','))}&vs_currencies=usd`);
+  if (!r.ok) return {};
+  const d = await r.json();
+  return (d && typeof d === 'object') ? d : {};
+}
+
+async function searchCoinGeckoId(query) {
+  const q = String(query || '').trim();
+  if (!q) return null;
+  const r = await fetch(`https://api.coingecko.com/api/v3/search?query=${encodeURIComponent(q)}`);
+  if (!r.ok) return null;
+  const d = await r.json();
+  const coins = (d && Array.isArray(d.coins)) ? d.coins : [];
+  if (!coins.length) return null;
+  const qUp = q.toUpperCase();
+  const exact = coins.find(c => String(c.symbol || '').toUpperCase() === qUp)
+    || coins.find(c => String(c.id || '').toLowerCase() === q.toLowerCase())
+    || coins[0];
+  return exact ? exact.id : null;
+}
+
+async function fetchTokenUnitPriceUsd(queryOrName, savedCgId = null) {
+  const raw = String(queryOrName || '').trim();
+  const sym = extractTokenSymbol(raw);
+  const looksLikeCgId = /^[a-z0-9-]+$/.test(raw) && raw.includes('-');
+  let cgId = savedCgId || (looksLikeCgId ? raw : (COINGECKO_ID_MAP[sym] || null));
+
+  // 1. CoinGecko by known/saved ID
+  if (cgId) {
+    try {
+      const prices = await fetchCoinGeckoSimpleByIds([cgId]);
+      const p = prices[cgId] && prices[cgId].usd;
+      if (p > 0) return { price: p, source: 'CoinGecko', symbol: sym || cgId.toUpperCase(), cgId };
+    } catch (e) {}
+  }
+
+  // 2. Binance spot (fast, CORS-friendly)
+  if (sym) {
+    try {
+      const b = await fetchFromBinance(sym);
+      if (b) return { ...b, cgId: cgId || null };
+    } catch (e) {}
+  }
+
+  // 3. Bybit spot fallback
+  if (sym) {
+    try {
+      const by = await fetchFromBybit(sym);
+      if (by) return { ...by, cgId: cgId || null };
+    } catch (e) {}
+  }
+
+  // 4. CoinGecko search by query or symbol (handles rare/new tokens)
+  try {
+    const foundId = await searchCoinGeckoId(sym || raw);
+    if (foundId) {
+      const prices = await fetchCoinGeckoSimpleByIds([foundId]);
+      const p = prices[foundId] && prices[foundId].usd;
+      if (p > 0) return { price: p, source: 'CoinGecko', symbol: sym || foundId.toUpperCase(), cgId: foundId };
+    }
+  } catch (e) {}
+
+  // 5. Fallback for major USD stablecoins
+  if (['USDT', 'USDC', 'FDUSD', 'DAI'].includes(sym)) {
+    return { price: 1, source: 'Stablecoin', symbol: sym, cgId: cgId || null };
+  }
+
+  return null;
+}
+
+function updateEvalPriceCalcHint() {
+  const hint = document.getElementById('eval-price-hint');
+  if (!hint || !modal || !modal.fetchedPrice) return;
+  const qtyInp = document.getElementById('eval-qty-input');
+  const valInp = document.getElementById('eval-value-input');
+  const fp = modal.fetchedPrice;
+  const qtyNum = parseQtyNum(qtyInp ? qtyInp.value : '');
+  if (!isNaN(qtyNum) && qtyNum > 0) {
+    const total = Math.round(fp.price * qtyNum * 100) / 100;
+    if (valInp) valInp.value = total;
+    hint.style.display = 'block';
+    hint.innerHTML = `✅ <b>1 ${escapeHtml(fp.symbol)} = ${formatTokenPrice(fp.price)}</b> (${escapeHtml(fp.source)})<br>Розрахунок: ${qtyNum} × ${formatTokenPrice(fp.price)} = <b>${fmtUsd(total)}</b>`;
+  } else {
+    hint.style.display = 'block';
+    hint.innerHTML = `✅ <b>1 ${escapeHtml(fp.symbol)} = ${formatTokenPrice(fp.price)}</b> (${escapeHtml(fp.source)})<br>Введіть кількість токенів нижче — сума порахується автоматично.`;
+  }
+}
+
+async function fetchEvalTokenPrice() {
+  if (!modal || modal.mode !== 'invest_eval' || !modal.asset) return;
+  const btn = document.getElementById('eval-fetch-price-btn');
+  const tickerInp = document.getElementById('eval-ticker-input');
+  const hint = document.getElementById('eval-price-hint');
+  const query = (tickerInp && tickerInp.value.trim()) ? tickerInp.value.trim() : modal.asset.name;
+  const useSavedCgId = tickerInp && tickerInp.value.trim().toLowerCase() === String(modal.asset.name || '').trim().toLowerCase()
+    ? modal.asset.cgId
+    : (COINGECKO_ID_MAP[extractTokenSymbol(query)] || (/^[a-z0-9-]+$/.test(query) && query.includes('-') ? query : modal.asset.cgId));
+
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Завантаження курсу…'; }
+  try {
+    const res = await fetchTokenUnitPriceUsd(query, useSavedCgId);
+    if (!res) {
+      if (hint) {
+        hint.style.display = 'block';
+        hint.innerHTML = `⚠️ Не вдалося знайти курс для «<b>${escapeHtml(query)}</b>». Вкажіть точний тікер (напр. <code>BTC</code>, <code>STRK</code>) або CoinGecko ID.`;
+      }
+      showToast('⚠️ Курс токена не знайдено');
+      return;
+    }
+    modal.fetchedPrice = res;
+    const cgHidden = document.getElementById('eval-cg-id-hidden');
+    if (cgHidden && res.cgId) cgHidden.value = res.cgId;
+    updateEvalPriceCalcHint();
+    showToast(`📡 ${res.symbol}: ${formatTokenPrice(res.price)} (${res.source})`);
+  } catch (e) {
+    if (hint) {
+      hint.style.display = 'block';
+      hint.innerHTML = '❌ Помилка мережі при отриманні курсу. Перевірте інтернет або введіть суму вручну.';
+    }
+    showToast('❌ Не вдалося отримати курс онлайн');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '📡 Підтягнути курс онлайн'; }
+  }
+}
+
+async function fetchAllTokenPrices() {
+  if (investPricesLoading) return;
+  const candidates = investAssets.filter(a => (a.assetType || 'tokens') === 'tokens' && !isNaN(parseQtyNum(a.quantity)) && parseQtyNum(a.quantity) > 0);
+  if (!candidates.length) {
+    showToast('ℹ️ Додайте кількість для токенів, щоб оновити ціни автоматично');
+    return;
+  }
+  investPricesLoading = true;
+  render();
+  try {
+    // 1. Batch CoinGecko request for known/saved IDs
+    const idsToFetch = [];
+    candidates.forEach(a => {
+      const sym = extractTokenSymbol(a.name);
+      const id = a.cgId || COINGECKO_ID_MAP[sym];
+      if (id) idsToFetch.push(id);
+    });
+    let cgBatch = {};
+    try { cgBatch = await fetchCoinGeckoSimpleByIds(idsToFetch); } catch (e) {}
+
+    let updatedCount = 0;
+    const updatedAt = new Date().toLocaleString('uk-UA', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+    const nextAssets = [];
+    for (const a of investAssets) {
+      const qtyNum = parseQtyNum(a.quantity);
+      const isToken = (a.assetType || 'tokens') === 'tokens' && !isNaN(qtyNum) && qtyNum > 0;
+      if (!isToken) { nextAssets.push(a); continue; }
+
+      const sym = extractTokenSymbol(a.name);
+      const id = a.cgId || COINGECKO_ID_MAP[sym];
+      let res = null;
+      if (id && cgBatch[id] && cgBatch[id].usd > 0) {
+        res = { price: cgBatch[id].usd, source: 'CoinGecko', symbol: sym, cgId: id };
+      } else {
+        try { res = await fetchTokenUnitPriceUsd(a.name, a.cgId); } catch (e) {}
+      }
+      if (res && res.price > 0) {
+        const nextCost = Math.round(valToUsd(a.investedAmount, getAssetCurrency(a)) * 100) / 100;
+        const nextVal = Math.round(res.price * qtyNum * 100) / 100;
+        updatedCount++;
+        nextAssets.push({
+          ...a,
+          currency: 'USD',
+          investedAmount: nextCost,
+          currentValue: nextVal,
+          cgId: res.cgId || a.cgId || null,
+          lastPriceUsd: res.price,
+          priceSource: res.source,
+          priceUpdatedAt: updatedAt
+        });
+      } else {
+        nextAssets.push(a);
+      }
+    }
+    investAssets = nextAssets;
+    if (updatedCount > 0) await saveInvestments();
+    showToast(updatedCount > 0 ? `✅ Оновлено ціну для ${updatedCount} з ${candidates.length} токенів` : '⚠️ Не вдалося оновити ціни токенів');
+  } catch (e) {
+    showToast('❌ Помилка оновлення цін');
+  } finally {
+    investPricesLoading = false;
+    render();
+  }
+}
+
 function openUpdateAssetValueModal(assetId) {
   const asset = investAssets.find(a => a.id === assetId);
   if (!asset) return;
@@ -2950,6 +3201,9 @@ function submitUpdateAssetValue(e) {
   const costVal = rawCost !== '' ? parseFloat(rawCost) : NaN;
   const qty = e.target.quantity ? e.target.quantity.value.trim() : modal.asset.quantity;
 
+  const fp = modal.fetchedPrice || null;
+  const cgIdField = e.target['cg-id'] ? e.target['cg-id'].value.trim() : '';
+  const updatedAt = fp ? new Date().toLocaleString('uk-UA', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : null;
   investAssets = investAssets.map(a => {
     if (a.id !== assetId) return a;
     const nextCost = (!isNaN(costVal) && costVal >= 0) ? costVal : valToUsd(a.investedAmount, getAssetCurrency(a));
@@ -2958,7 +3212,11 @@ function submitUpdateAssetValue(e) {
       currency: 'USD',
       investedAmount: Math.round(nextCost * 100) / 100,
       currentValue: Math.round(val * 100) / 100,
-      quantity: qty
+      quantity: qty,
+      cgId: (fp && fp.cgId) || cgIdField || a.cgId || null,
+      lastPriceUsd: fp ? fp.price : a.lastPriceUsd,
+      priceSource: fp ? fp.source : a.priceSource,
+      priceUpdatedAt: updatedAt || a.priceUpdatedAt
     };
   });
   saveInvestments();
@@ -3457,9 +3715,14 @@ function renderInvestTab(simState) {
       </button>
     </div>
 
-    <button class="invest-buy-btn" onclick="openBuyAssetModal()">
+    <button class="invest-buy-btn" style="margin-bottom:${investAssets.some(a => (a.assetType || 'tokens') === 'tokens' && !isNaN(parseQtyNum(a.quantity)) && parseQtyNum(a.quantity) > 0) ? '10px' : '22px'};" onclick="openBuyAssetModal()">
       <span>+ Купити / Додати актив ($)</span>
     </button>
+    ${investAssets.some(a => (a.assetType || 'tokens') === 'tokens' && !isNaN(parseQtyNum(a.quantity)) && parseQtyNum(a.quantity) > 0) ? `
+      <button class="backup-btn" style="width:100%; margin-bottom:22px; color:var(--save); border-color:rgba(91,155,217,0.4);" onclick="fetchAllTokenPrices()" ${investPricesLoading ? 'disabled' : ''}>
+        ${investPricesLoading ? '⏳ Оновлення курсів токенів…' : '📡 Оновити курси всіх токенів (CoinGecko / Binance)'}
+      </button>
+    ` : ''}
 
     <section class="list-section">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
@@ -3487,6 +3750,7 @@ function renderInvestTab(simState) {
             <div>
               <div class="asset-name">${tInfo.icon} ${escapeHtml(a.name)} ${a.quantity ? `<span style="font-size:13px; color:var(--accent); font-weight:600">(${escapeHtml(a.quantity)})</span>` : ''}</div>
               <div class="asset-sub">${escapeHtml(tInfo.label)} ${a.isAllocPending ? '• <span style="color:var(--accent)">⏳ Заявка подана</span>' : ''} • Вкладено: ${fmtUsd(costUsd)}${curTag} • ${escapeHtml(a.date)}</div>
+              ${a.lastPriceUsd ? `<div class="asset-sub" style="color:var(--save)">1 ${escapeHtml(extractTokenSymbol(a.name) || 'шт')} = ${formatTokenPrice(a.lastPriceUsd)} (${escapeHtml(a.priceSource || 'API')}${a.priceUpdatedAt ? `, ${escapeHtml(a.priceUpdatedAt)}` : ''})</div>` : ''}
               ${a.note ? `<div class="asset-sub" style="color:var(--text-tertiary)">${escapeHtml(a.note)}</div>` : ''}
             </div>
             <div>
@@ -4728,14 +4992,26 @@ function renderModal() {
     const aCur = getAssetCurrency(a);
     const curUsd = Math.round(valToUsd(a.currentValue ?? a.investedAmount, aCur) * 100) / 100;
     const costUsd = Math.round(valToUsd(a.investedAmount, aCur) * 100) / 100;
+    const detectedSym = extractTokenSymbol(a.name);
+    const defaultQuery = a.cgId || detectedSym || a.name;
     return `
     <div class="overlay" onclick="if(event.target===this) closeModal()">
-      <div class="sheet" style="max-width:400px;">
+      <div class="sheet" style="max-width:420px;">
         <h3 class="sheet-title">📊 Оцінка в $: ${escapeHtml(a.name)}</h3>
-        <p style="font-size:13px; color:var(--text-secondary); margin:-8px 0 14px;">
+        <p style="font-size:13px; color:var(--text-secondary); margin:-8px 0 12px;">
           Курс: 1 $ = ${usdRate.toFixed(2)} ₴. Після збереження актив рахуватиметься в доларах.
         </p>
         <form onsubmit="submitUpdateAssetValue(event)">
+          <input type="hidden" name="cg-id" id="eval-cg-id-hidden" value="${escapeHtml(a.cgId || '')}">
+          <div style="background:var(--bg-elevated-2); border:1px solid var(--stroke); border-radius:var(--radius-sm); padding:10px 12px; margin-bottom:14px;">
+            <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:6px;">Тікер або CoinGecko ID (для автокурсу)</label>
+            <div style="display:flex; gap:8px; margin-bottom:8px;">
+              <input id="eval-ticker-input" type="text" value="${escapeHtml(defaultQuery)}" placeholder="Напр: BTC, STRK, starknet" autocomplete="off" style="flex:1; background:var(--bg-elevated); border:1px solid var(--stroke); border-radius:10px; padding:9px 11px; color:var(--text-primary); font-size:14px;">
+            </div>
+            <button type="button" id="eval-fetch-price-btn" class="backup-btn" style="width:100%; color:var(--save); border-color:rgba(91,155,217,0.45); font-weight:600;" onclick="fetchEvalTokenPrice()">📡 Підтягнути курс онлайн</button>
+            <div style="font-size:11px; color:var(--text-tertiary); margin-top:6px;">Джерела: CoinGecko → Binance → Bybit (без API-ключа)</div>
+            <div id="eval-price-hint" style="display:none; font-size:12.5px; color:var(--text-primary); margin-top:8px; padding-top:8px; border-top:1px dashed var(--stroke); line-height:1.45;"></div>
+          </div>
           <div class="field">
             <label>Поточна вартість, $ (USD)</label>
             <input id="eval-value-input" name="value" type="text" inputmode="decimal" value="${curUsd}" required autocomplete="off">
@@ -4746,7 +5022,7 @@ function renderModal() {
           </div>
           <div class="field">
             <label>Кількість</label>
-            <input name="quantity" type="text" value="${escapeHtml(a.quantity || '')}" placeholder="Напр: 150 шт">
+            <input id="eval-qty-input" name="quantity" type="text" value="${escapeHtml(a.quantity || '')}" oninput="updateEvalPriceCalcHint()" placeholder="Напр: 150 шт">
           </div>
           <div class="sheet-actions">
             <button type="button" class="btn btn-cancel" onclick="closeModal()">Скасувати</button>
