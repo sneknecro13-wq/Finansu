@@ -540,10 +540,13 @@
 window.onerror = function(msg, url, line, col, error) {
   var app = document.getElementById('app');
   if (app) {
+    var safeMsg = String(msg || error || 'Невідома помилка')
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    var safeLine = String(line || '?').replace(/[^0-9?]/g, '');
     app.innerHTML = '<div style="padding:40px 20px; color:#f2685c; font-family:sans-serif; text-align:center;">' +
       '<div style="font-size:36px; margin-bottom:12px;">⚠️</div>' +
       '<div style="font-size:17px; font-weight:700; color:#f2f3f5; margin-bottom:8px;">Помилка запуску скрипта</div>' +
-      '<div style="font-size:13px; color:#8b90a0; margin-bottom:20px; word-break:break-word;">' + (msg || error) + ' (рядок ' + line + ')</div>' +
+      '<div style="font-size:13px; color:#8b90a0; margin-bottom:20px; word-break:break-word;">' + safeMsg + ' (рядок ' + safeLine + ')</div>' +
       '<button onclick="modal=null; if(typeof render===\'function\'){render();}else{location.reload();}" style="background:#d4a24c; color:#14161c; font-weight:700; border:none; padding:12px 18px; border-radius:12px; font-size:14px; cursor:pointer;">Повернутися в додаток</button>' +
     '</div>';
   }
@@ -553,6 +556,7 @@ window.onerror = function(msg, url, line, col, error) {
 const MONTHS_UK = ['Січень','Лютий','Березень','Квітень','Травень','Червень','Липень','Серпень','Вересень','Жовтень','Листопад','Грудень'];
 const STORAGE_KEY = 'finance-transactions-v1';
 const CATS_KEY = 'finance-custom-categories-v1';
+const DELETED_CATS_KEY = 'finance-deleted-default-categories-v1';
 const CATS_ICONS_KEY = 'finance-category-icons-v1';
 const INVEST_ASSETS_KEY = 'finance-invest-assets-v1';
 const INVEST_HISTORY_KEY = 'finance-invest-history-v1';
@@ -626,6 +630,7 @@ let activeTab = 'finance'; // 'finance' | 'jobs' | 'invest'
 let activeReimbTab = 'parking'; // 'parking' | 'debt'
 let transactions = [];
 let customCategories = { income: [], expense: [], save: [], take: [], invest_in: ['Інвестиції'], invest_out: ['Інвестиції'] };
+let deletedDefaultCategories = { income: [], expense: [], save: [], take: [], invest_in: [], invest_out: [] };
 let investAssets = [];
 let investHistory = [];
 let startingBalance = 0;
@@ -672,6 +677,10 @@ function fmtUsd(n) {
 
 function getAssetCurrency(a) {
   return (a && a.currency === 'USD') ? 'USD' : 'UAH';
+}
+
+function getHistoryCurrency(h) {
+  return (h && h.currency === 'USD') ? 'USD' : 'UAH';
 }
 
 function valToUsd(val, currency) {
@@ -877,13 +886,29 @@ async function loadData() {
     }
   } catch (e) { investStartingBalance = 0; }
 
+  try {
+    if (window.storage) {
+      const res = await window.storage.get(DELETED_CATS_KEY, false);
+      deletedDefaultCategories = res ? JSON.parse(res.value) : {};
+    } else {
+      const raw = localStorage.getItem(DELETED_CATS_KEY);
+      deletedDefaultCategories = raw ? JSON.parse(raw) : {};
+    }
+    if (!deletedDefaultCategories || typeof deletedDefaultCategories !== 'object') deletedDefaultCategories = {};
+  } catch (e) { deletedDefaultCategories = {}; }
+
   let seeded = false;
   Object.keys(DEFAULT_CATS).forEach((type) => {
-    const existing = customCategories[type] || [];
+    const existing = Array.isArray(customCategories[type]) ? customCategories[type] : [];
+    const deleted = Array.isArray(deletedDefaultCategories[type]) ? deletedDefaultCategories[type] : [];
+    deletedDefaultCategories[type] = deleted;
     if (!Array.isArray(customCategories[type])) seeded = true;
-    const merged = DEFAULT_CATS[type].concat(existing.filter((c) => !DEFAULT_CATS[type].includes(c)));
-    if (merged.length !== existing.length || !Array.isArray(customCategories[type])) seeded = true;
-    customCategories[type] = merged;
+    const defaultsToKeep = DEFAULT_CATS[type].filter((c) => !deleted.includes(c));
+    const merged = defaultsToKeep.concat(existing.filter((c) => !DEFAULT_CATS[type].includes(c)));
+    const addedDefaults = defaultsToKeep.filter((c) => !existing.includes(c));
+    const finalList = existing.concat(addedDefaults);
+    if (finalList.length !== existing.length || !Array.isArray(customCategories[type])) seeded = true;
+    customCategories[type] = existing.length ? finalList : merged;
   });
   if (seeded) saveCategories();
   loaded = true;
@@ -911,8 +936,13 @@ async function saveStartingBalance(val) {
 
 async function saveCategories() {
   try {
-    if (window.storage) await window.storage.set(CATS_KEY, JSON.stringify(customCategories), false);
-    else localStorage.setItem(CATS_KEY, JSON.stringify(customCategories));
+    if (window.storage) {
+      await window.storage.set(CATS_KEY, JSON.stringify(customCategories), false);
+      await window.storage.set(DELETED_CATS_KEY, JSON.stringify(deletedDefaultCategories), false);
+    } else {
+      localStorage.setItem(CATS_KEY, JSON.stringify(customCategories));
+      localStorage.setItem(DELETED_CATS_KEY, JSON.stringify(deletedDefaultCategories));
+    }
   } catch (e) { console.error(e); }
   scheduleCloudSync();
   scheduleTelegramSync();
@@ -1222,8 +1252,8 @@ function validateSimulatedState(proposedTx, proposedAssets = investAssets, propo
   const invOut = confirmed.filter(t => t.type === 'invest_out').reduce((s, t) => s + t.amount, 0);
 
   const investTotalInUah = customInvestStart + invIn - invOut;
-  const boughtSumUah = proposedHistory.filter(h => h.action === 'buy').reduce((s, h) => s + (h.currency === 'USD' ? (h.uahAmount ?? h.amount * usdRate) : h.amount), 0);
-  const soldSumUah = proposedHistory.filter(h => h.action === 'sell').reduce((s, h) => s + (h.currency === 'USD' ? (h.uahAmount ?? h.amount * usdRate) : h.amount), 0);
+  const boughtSumUah = proposedHistory.filter(h => h.action === 'buy').reduce((s, h) => s + (getHistoryCurrency(h) === 'USD' ? (typeof h.uahAmount === 'number' ? h.uahAmount : valToUah(h.amount, 'USD')) : (Number(h.amount) || 0)), 0);
+  const soldSumUah = proposedHistory.filter(h => h.action === 'sell').reduce((s, h) => s + (getHistoryCurrency(h) === 'USD' ? (typeof h.uahAmount === 'number' ? h.uahAmount : valToUah(h.amount, 'USD')) : (Number(h.amount) || 0)), 0);
 
   return {
     savings: sav - tak,
@@ -1342,6 +1372,11 @@ function deleteCategory(type, cat) {
 
 function executeDeleteCategory(type, cat) {
   customCategories[type] = (customCategories[type] || []).filter((c) => c !== cat);
+  if ((DEFAULT_CATS[type] || []).includes(cat)) {
+    const delList = Array.isArray(deletedDefaultCategories[type]) ? deletedDefaultCategories[type] : [];
+    if (!delList.includes(cat)) delList.push(cat);
+    deletedDefaultCategories[type] = delList;
+  }
   saveCategories();
   closeModal();
   showToast(`🗑️ Категорію «${cat}» видалено`);
@@ -1747,11 +1782,15 @@ function submitJobDetails(e) {
     comment: shortComment
   };
 
+  let autoClosedJob = false;
   if (isPending) {
     const newRemaining = Math.max(0, Math.round((newInitial - job.paidTotal) * 100) / 100);
     updatedFields.date = createdAt;
     if (newRemaining === 0 && job.paidTotal > 0) {
       updatedFields.amount = 0;
+      updatedFields.status = 'confirmed';
+      updatedFields.confirmedAt = toLocalDateString(new Date());
+      autoClosedJob = true;
     } else {
       updatedFields.amount = newRemaining;
     }
@@ -1777,7 +1816,7 @@ function submitJobDetails(e) {
   transactions = proposedTx;
   saveData();
   closeModal();
-  showToast('✅ Деталі роботи оновлено!');
+  showToast(autoClosedJob ? '✅ Роботу оновлено та закрито (оплачено повністю)!' : '✅ Деталі роботи оновлено!');
 }
 
 function reopenClosedJobToPending(jobId) {
@@ -1863,15 +1902,16 @@ function mergeDuplicateAssets() {
     const k = (a.assetType || 'tokens') + '::' + (a.name || '').trim().toLowerCase();
     const matches = investAssets.filter(x => ((x.assetType || 'tokens') + '::' + (x.name || '').trim().toLowerCase()) === k);
     if (matches.length > 1) {
-      let totalCost = 0;
-      let totalCur = 0;
+      let totalCostUsd = 0;
+      let totalCurUsd = 0;
       let totalQty = 0;
       let hasQty = true;
       const notes = [];
       matches.forEach(m => {
         processedIds.add(m.id);
-        totalCost += (m.investedAmount || 0);
-        totalCur += (m.currentValue ?? m.investedAmount ?? 0);
+        const mCur = getAssetCurrency(m);
+        totalCostUsd += valToUsd(m.investedAmount || 0, mCur);
+        totalCurUsd += valToUsd(m.currentValue ?? m.investedAmount ?? 0, mCur);
         const qn = parseQtyNum(m.quantity);
         if (!isNaN(qn)) totalQty += qn;
         else if (m.quantity) hasQty = false;
@@ -1880,8 +1920,9 @@ function mergeDuplicateAssets() {
       const first = matches[0];
       newAssets.push({
         ...first,
-        investedAmount: Math.round(totalCost * 100) / 100,
-        currentValue: Math.round(totalCur * 100) / 100,
+        currency: 'USD',
+        investedAmount: Math.round(totalCostUsd * 100) / 100,
+        currentValue: Math.round(totalCurUsd * 100) / 100,
         quantity: hasQty && totalQty > 0 ? String(Math.round(totalQty * 1000000) / 1000000) : first.quantity,
         note: [...new Set(notes)].join('; ')
       });
@@ -1935,9 +1976,12 @@ function submitSwapAsset(e) {
 
   if (!targetName) { showToast('❌ Введіть назву цільового активу'); return; }
 
+  const srcCur = getAssetCurrency(src);
+  const srcCostUsd = valToUsd(src.investedAmount, srcCur);
+  const srcValUsd = valToUsd(src.currentValue ?? src.investedAmount, srcCur);
   const srcQtyNum = parseQtyNum(src.quantity);
-  let spendCost = src.investedAmount;
-  let spendCur = src.currentValue ?? src.investedAmount;
+  let spendCostUsd = srcCostUsd;
+  let spendCurUsd = srcValUsd;
   let remainQtyStr = '';
   let fullySpent = false;
 
@@ -1952,34 +1996,39 @@ function submitSwapAsset(e) {
     if (ratio >= 0.9999) {
       fullySpent = true;
     } else {
-      spendCost = Math.round(src.investedAmount * ratio * 100) / 100;
-      spendCur = Math.round((src.currentValue ?? src.investedAmount) * ratio * 100) / 100;
+      spendCostUsd = Math.round(srcCostUsd * ratio * 100) / 100;
+      spendCurUsd = Math.round(srcValUsd * ratio * 100) / 100;
       const rem = Math.round((srcQtyNum - spendQty) * 1000000) / 1000000;
       remainQtyStr = String(rem);
     }
   } else {
-    const rawSpendUah = form['spend-uah'].value.trim().replace(',', '.').replace(/[^0-9.]/g, '');
-    const spendUah = parseFloat(rawSpendUah);
-    if (!spendUah || spendUah <= 0 || spendUah > src.investedAmount + 0.01) {
-      showToast(`❌ Вкажіть коректну суму (до ${fmt(src.investedAmount)} грн)`);
+    const spendInput = form['spend-usd'] || form['spend-uah'];
+    const rawSpendUsd = spendInput.value.trim().replace(',', '.').replace(/[^0-9.]/g, '');
+    const spendUsd = parseFloat(rawSpendUsd);
+    if (!spendUsd || spendUsd <= 0 || spendUsd > srcCostUsd + 0.01) {
+      showToast(`❌ Вкажіть коректну суму (до ${fmtUsd(srcCostUsd)})`);
       return;
     }
-    if (spendUah >= src.investedAmount - 0.01) {
+    if (spendUsd >= srcCostUsd - 0.01) {
       fullySpent = true;
     } else {
-      const ratio = spendUah / src.investedAmount;
-      spendCost = spendUah;
-      spendCur = Math.round((src.currentValue ?? src.investedAmount) * ratio * 100) / 100;
+      const ratio = srcCostUsd > 0 ? (spendUsd / srcCostUsd) : 1;
+      spendCostUsd = Math.round(spendUsd * 100) / 100;
+      spendCurUsd = Math.round(srcValUsd * ratio * 100) / 100;
     }
   }
+
+  spendCostUsd = Math.round(spendCostUsd * 100) / 100;
+  spendCurUsd = Math.round(spendCurUsd * 100) / 100;
 
   if (fullySpent) {
     investAssets = investAssets.filter(a => a.id !== src.id);
   } else {
     investAssets = investAssets.map(a => a.id === src.id ? {
       ...a,
-      investedAmount: Math.max(0, Math.round((a.investedAmount - spendCost) * 100) / 100),
-      currentValue: Math.max(0, Math.round(((a.currentValue ?? a.investedAmount) - spendCur) * 100) / 100),
+      currency: 'USD',
+      investedAmount: Math.max(0, Math.round((srcCostUsd - spendCostUsd) * 100) / 100),
+      currentValue: Math.max(0, Math.round((srcValUsd - spendCurUsd) * 100) / 100),
       quantity: remainQtyStr || a.quantity
     } : a);
   }
@@ -1988,9 +2037,10 @@ function submitSwapAsset(e) {
     id: 'asset_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
     assetType: targetType,
     name: targetName,
+    currency: 'USD',
     quantity: targetQty,
-    investedAmount: spendCost,
-    currentValue: spendCur,
+    investedAmount: spendCostUsd,
+    currentValue: spendCurUsd,
     date: dateStr,
     note: note || `З ${src.name}`,
     isAllocPending: isPendingAlloc,
@@ -2002,7 +2052,9 @@ function submitSwapAsset(e) {
     action: 'swap',
     assetName: `${src.name} → ${targetName}`,
     assetType: targetType,
-    amount: spendCost,
+    amount: spendCostUsd,
+    currency: 'USD',
+    uahAmount: Math.round(spendCostUsd * usdRate),
     pnl: 0,
     date: dateStr,
     note: targetQty ? `Отримано: ${targetQty}` : ''
@@ -2010,7 +2062,7 @@ function submitSwapAsset(e) {
 
   saveInvestments();
   closeModal();
-  showToast(`🎯 Переведено ${fmt(spendCost)} грн з ${src.name} в ${targetName}!`);
+  showToast(`🎯 Переведено ${fmtUsd(spendCostUsd)} з ${src.name} в ${targetName}!`);
 }
 
 function openSettleAllocModal(assetId) {
@@ -2027,6 +2079,10 @@ function submitSettleAlloc(e) {
   const actionType = form['alloc-action'].value;
   const dateStr = toLocalDateString(new Date());
 
+  const aCur = getAssetCurrency(a);
+  const aCostUsd = Math.round(valToUsd(a.investedAmount, aCur) * 100) / 100;
+  const aValUsd = Math.round(valToUsd(a.currentValue ?? a.investedAmount, aCur) * 100) / 100;
+
   if (actionType === 'cancel') {
     const backName = a.sourceAssetName || 'USDT';
     const backQty = form['refund-usdt-qty'] ? form['refund-usdt-qty'].value.trim() : '';
@@ -2035,9 +2091,10 @@ function submitSettleAlloc(e) {
       id: 'asset_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
       assetType: 'tokens',
       name: backName,
+      currency: 'USD',
       quantity: backQty,
-      investedAmount: a.investedAmount,
-      currentValue: a.currentValue ?? a.investedAmount,
+      investedAmount: aCostUsd,
+      currentValue: aValUsd,
       date: dateStr,
       note: `Повернення заявки ${a.name}`
     });
@@ -2046,45 +2103,50 @@ function submitSettleAlloc(e) {
       action: 'swap',
       assetName: `${a.name} ↩ ${backName}`,
       assetType: 'tokens',
-      amount: a.investedAmount,
+      amount: aCostUsd,
+      currency: 'USD',
+      uahAmount: Math.round(aCostUsd * usdRate),
       pnl: 0,
       date: dateStr,
       note: 'Заявку скасовано'
     });
     saveInvestments();
     closeModal();
-    showToast(`↩️ Заявку скасовано, ${fmt(a.investedAmount)} грн повернуто в ${backName}!`);
+    showToast(`↩️ Заявку скасовано, ${fmtUsd(aCostUsd)} повернуто в ${backName}!`);
     return;
   }
 
   const finalQty = form['final-qty'].value.trim();
-  const rawRefundUah = form['refund-uah'].value.trim().replace(',', '.').replace(/[^0-9.]/g, '');
-  const refundUah = parseFloat(rawRefundUah) || 0;
+  const refundField = form['refund-usd'] || form['refund-uah'];
+  const rawRefundUsd = refundField.value.trim().replace(',', '.').replace(/[^0-9.]/g, '');
+  const refundUsd = parseFloat(rawRefundUsd) || 0;
   const refundQty = form['refund-usdt-qty'] ? form['refund-usdt-qty'].value.trim() : '';
 
-  if (refundUah > a.investedAmount) {
+  if (refundUsd > aCostUsd + 0.01) {
     showToast('❌ Сума повернення не може перевищувати вкладене');
     return;
   }
 
-  const newCost = Math.round((a.investedAmount - refundUah) * 100) / 100;
+  const newCostUsd = Math.max(0, Math.round((aCostUsd - refundUsd) * 100) / 100);
   investAssets = investAssets.map(x => x.id === a.id ? {
     ...x,
+    currency: 'USD',
     quantity: finalQty || x.quantity,
-    investedAmount: newCost,
-    currentValue: newCost,
+    investedAmount: newCostUsd,
+    currentValue: newCostUsd,
     isAllocPending: false
   } : x);
 
-  if (refundUah > 0) {
+  if (refundUsd > 0) {
     const backName = a.sourceAssetName || 'USDT';
     investAssets.unshift({
       id: 'asset_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
       assetType: 'tokens',
       name: backName,
+      currency: 'USD',
       quantity: refundQty,
-      investedAmount: refundUah,
-      currentValue: refundUah,
+      investedAmount: Math.round(refundUsd * 100) / 100,
+      currentValue: Math.round(refundUsd * 100) / 100,
       date: dateStr,
       note: `Решта з алокації ${a.name}`
     });
@@ -2397,8 +2459,14 @@ function openDeleteAssetModal(assetId) {
 function executeDeleteAsset(assetId) {
   const asset = investAssets.find(a => a.id === assetId);
   if (!asset) { closeModal(); return; }
+  const costUsd = Math.round(valToUsd(asset.investedAmount, getAssetCurrency(asset)) * 100) / 100;
   investAssets = investAssets.filter(a => a.id !== assetId);
-  const exactBuyIdx = investHistory.findIndex(h => h.action === 'buy' && h.assetName === asset.name && h.amount === asset.investedAmount && h.date === asset.date);
+  const exactBuyIdx = investHistory.findIndex(h =>
+    h.action === 'buy' &&
+    h.assetName === asset.name &&
+    h.date === asset.date &&
+    Math.abs(valToUsd(h.amount, getHistoryCurrency(h)) - costUsd) < 0.02
+  );
   if (exactBuyIdx !== -1) {
     investHistory.splice(exactBuyIdx, 1);
   } else {
@@ -2407,7 +2475,9 @@ function executeDeleteAsset(assetId) {
       action: 'sell',
       assetName: asset.name,
       assetType: asset.assetType,
-      amount: asset.investedAmount,
+      amount: costUsd,
+      currency: 'USD',
+      uahAmount: Math.round(costUsd * usdRate),
       pnl: 0,
       date: toLocalDateString(new Date()),
       note: 'Видалення позиції (повернення в кеш)'
@@ -2475,6 +2545,12 @@ function selectCategory(btn, value) {
     if (customInput) customInput.required = false;
     if (iconBar) iconBar.style.display = 'flex';
     if (currentIconSpan) currentIconSpan.textContent = iconFor(value);
+    const reimbSel = document.getElementById('reimb-group-select');
+    if (reimbSel && reimbSel.value === 'none') {
+      const vl = String(value || '').trim().toLowerCase();
+      if (vl === 'парковка' || vl === 'паркінг') reimbSel.value = 'parking';
+      else if (vl === 'борг' || vl === 'борги') reimbSel.value = 'debt';
+    }
   }
 }
 
@@ -2526,15 +2602,14 @@ function submitModal(e) {
   let isDebt = Boolean(modal.isDebt || (modal.tx ? modal.tx.isDebt : false));
   let isDebtRefund = Boolean(modal.isDebtRefund || (modal.tx ? modal.tx.isDebtRefund : false));
 
-  if (form['is-parking-check']) {
+  if (form['reimb-group']) {
+    const rg = form['reimb-group'].value;
+    isParking = rg === 'parking';
+    isDebt = rg === 'debt';
+  } else if (form['is-parking-check']) {
     if (form['is-parking-check'].checked) {
-      if (catLower === 'борг' || catLower === 'борги' || (modal.mode === 'create' && activeReimbTab === 'debt' && catLower !== 'парковка' && catLower !== 'паркінг')) {
-        isDebt = true;
-        isParking = false;
-      } else {
-        isParking = true;
-        isDebt = false;
-      }
+      isDebt = (catLower === 'борг' || catLower === 'борги' || Boolean(modal.isDebt || (modal.tx && modal.tx.isDebt)));
+      isParking = !isDebt;
     } else {
       isParking = false;
       isDebt = false;
@@ -2602,6 +2677,9 @@ function submitModal(e) {
 
   const currentCats = customCategories[modal.type] || [];
   if (!currentCats.some(c => c.toLowerCase() === category.toLowerCase())) {
+    if (Array.isArray(deletedDefaultCategories[modal.type])) {
+      deletedDefaultCategories[modal.type] = deletedDefaultCategories[modal.type].filter(c => c.toLowerCase() !== category.toLowerCase());
+    }
     customCategories[modal.type] = [...currentCats, category]; saveCategories();
     if (form['custom-cat-icon']) {
       categoryIcons[category] = form['custom-cat-icon'].value || '📌';
@@ -2684,7 +2762,7 @@ function submitModal(e) {
         isJob: modal.tx.isJob || (modal.tx.type === 'income' && !isParkingRefund && !isDebtRefund),
         jobLocation: modal.tx.jobLocation || '',
         jobDesc: modal.tx.jobDesc || '',
-        comment: modal.tx.comment || comment || '',
+        comment: comment || modal.tx.comment || '',
         status: 'confirmed',
         confirmedAt: dateStr
       });
@@ -2704,7 +2782,7 @@ function renderInvestTab(simState) {
 
   const unrealizedPnlUsd = totalAssetsUsd - totalCostUsd;
   const unrealizedPct = totalCostUsd > 0 ? Math.round((unrealizedPnlUsd / totalCostUsd) * 1000) / 10 : 0;
-  const realizedPnlUsd = investHistory.filter(h => h.action === 'sell').reduce((s, h) => s + valToUsd(h.pnl || 0, h.currency === 'USD' ? 'USD' : 'UAH'), 0);
+  const realizedPnlUsd = investHistory.filter(h => h.action === 'sell').reduce((s, h) => s + valToUsd(h.pnl || 0, getHistoryCurrency(h)), 0);
 
   const pnlClass = unrealizedPnlUsd > 0.005 ? 'pos' : (unrealizedPnlUsd < -0.005 ? 'neg' : 'flat');
   const pnlSign = unrealizedPnlUsd > 0 ? '+' : '';
@@ -3654,13 +3732,14 @@ function renderModal() {
     const tInfo = investTypeInfo(modal.selectedType);
     const srcQtyNum = parseQtyNum(a.quantity);
     const hasNumQty = !isNaN(srcQtyNum) && srcQtyNum > 0;
+    const srcCostUsd = Math.round(valToUsd(a.investedAmount, getAssetCurrency(a)) * 100) / 100;
 
     return `
     <div class="overlay" onclick="if(event.target===this) closeModal()">
       <div class="sheet">
         <h3 class="sheet-title">🔄 Обмін / В алокацію з ${escapeHtml(a.name)}</h3>
         <p style="font-size:13px; color:var(--text-secondary); margin:-8px 0 14px;">
-          Доступно: <b>${hasNumQty ? `${srcQtyNum} ${escapeHtml(a.name)}` : `${fmt(a.investedAmount)} грн`}</b> (собівартість: ${fmt(a.investedAmount)} грн).
+          Доступно: <b>${hasNumQty ? `${srcQtyNum} ${escapeHtml(a.name)}` : fmtUsd(srcCostUsd)}</b> (собівартість: ${fmtUsd(srcCostUsd)} ≈ ${fmt(srcCostUsd * usdRate)} грн).
         </p>
         <form onsubmit="submitSwapAsset(event)">
           ${hasNumQty ? `
@@ -3673,8 +3752,8 @@ function renderModal() {
           </div>
           ` : `
           <div class="field">
-            <label>Яку частку собівартості перевести, грн</label>
-            <input name="spend-uah" type="text" inputmode="decimal" value="${a.investedAmount}" required autocomplete="off">
+            <label>Яку частку собівартості перевести, $ (USD)</label>
+            <input name="spend-usd" type="text" inputmode="decimal" value="${srcCostUsd}" required autocomplete="off">
           </div>
           `}
           <div class="field">
@@ -3725,12 +3804,13 @@ function renderModal() {
 
   if (modal.mode === 'invest_settle_alloc') {
     const a = modal.asset;
+    const aCostUsd = Math.round(valToUsd(a.investedAmount, getAssetCurrency(a)) * 100) / 100;
     return `
     <div class="overlay" onclick="if(event.target===this) closeModal()">
       <div class="sheet">
         <h3 class="sheet-title">🎯 Підсумки алокації: ${escapeHtml(a.name)}</h3>
         <p style="font-size:13px; color:var(--text-secondary); margin:-8px 0 14px;">
-          Подано на суму: <b>${fmt(a.investedAmount)} грн</b>. Якщо заявку видали не повністю або скасували — решта повернеться в ${escapeHtml(a.sourceAssetName || 'USDT')}.
+          Подано на суму: <b>${fmtUsd(aCostUsd)}</b> (≈ ${fmt(aCostUsd * usdRate)} грн). Якщо заявку видали не повністю або скасували — решта повернеться в ${escapeHtml(a.sourceAssetName || 'USDT')}.
         </p>
         <form onsubmit="submitSettleAlloc(event)">
           <div class="field">
@@ -3746,8 +3826,8 @@ function renderModal() {
               <input name="final-qty" type="text" value="${escapeHtml(a.quantity || '')}" placeholder="Напр: 5.56 ANTx">
             </div>
             <div class="field">
-              <label>Якщо частину не видали — скільки грн повернулося</label>
-              <input name="refund-uah" type="text" inputmode="decimal" value="0" placeholder="0">
+              <label>Якщо частину не видали — скільки $ (USD) повернулося</label>
+              <input name="refund-usd" type="text" inputmode="decimal" value="0" placeholder="0">
             </div>
           </div>
           <div class="field">
@@ -3798,8 +3878,6 @@ function renderModal() {
 
   if (modal.mode === 'invest_buy') {
     const tInfo = investTypeInfo(modal.selectedType);
-    const sim = validateSimulatedState(transactions);
-    const needMainDefault = sim.investCash <= 0;
     return `
     <div class="overlay" onclick="if(event.target===this) closeModal()">
       <div class="sheet">
@@ -3955,6 +4033,7 @@ function renderModal() {
   if (modal.mode === 'delete_asset_confirm') {
     const a = modal.asset;
     const tInfo = investTypeInfo(a.assetType);
+    const costUsd = Math.round(valToUsd(a.investedAmount, getAssetCurrency(a)) * 100) / 100;
     return `
     <div class="overlay" onclick="if(event.target===this) closeModal()">
       <div class="sheet" style="max-width:400px; text-align:center;">
@@ -3963,7 +4042,7 @@ function renderModal() {
         </div>
         <h3 class="sheet-title" style="margin:0 0 6px; font-size:18px;">Видалити актив?</h3>
         <p style="font-size:13px; color:var(--text-secondary); margin:0 0 16px;">
-          Актив «${tInfo.icon} ${escapeHtml(a.name)}» буде видалено з портфеля, а вкладені <b>${fmt(a.investedAmount)} грн</b> повернуться у вільний інвест-кеш.
+          Актив «${tInfo.icon} ${escapeHtml(a.name)}» буде видалено з портфеля, а вкладені <b>${fmtUsd(costUsd)}</b> (≈ ${fmt(costUsd * usdRate)} грн) повернуться у вільний інвест-кеш.
         </p>
         <div class="sheet-actions">
           <button type="button" class="btn btn-cancel" onclick="closeModal()">Скасувати</button>
@@ -4086,7 +4165,6 @@ function renderModal() {
   const isPending = tx.status === 'pending';
   const opts = customCategories[modal.type] || []; 
   const selectedCat = modal.forcedCategory || tx.category || opts[0] || '';
-  const isReimbExpenseChecked = Boolean(modal.isParking || modal.isDebt || tx.isParking || tx.isDebt);
 
   let modalHtml = `
   <div class="overlay" onclick="if(event.target===this) closeModal()">
@@ -4123,13 +4201,15 @@ function renderModal() {
   `;
 
   if (modal.type === 'expense') {
-    const showAsDebtLabel = Boolean(modal.isDebt || (modal.tx && modal.tx.isDebt) || (!modal.isParking && !(modal.tx && modal.tx.isParking) && activeReimbTab === 'debt'));
+    const reimbGroupVal = (modal.isDebt || tx.isDebt) ? 'debt' : ((modal.isParking || tx.isParking) ? 'parking' : 'none');
     modalHtml += `
       <div class="field">
-        <label class="field-checkbox">
-          <input type="checkbox" name="is-parking-check" ${isReimbExpenseChecked ? 'checked' : ''}>
-          <span>${showAsDebtLabel ? '💸 Очікує повернення (борг)' : '🅿️ Очікує повернення (парковка)'}</span>
-        </label>
+        <label>Взаєморозрахунки (під повернення)</label>
+        <select name="reimb-group" id="reimb-group-select">
+          <option value="none" ${reimbGroupVal === 'none' ? 'selected' : ''}>Звичайна витрата (не повертається)</option>
+          <option value="parking" ${reimbGroupVal === 'parking' ? 'selected' : ''}>🅿️ Очікує повернення (парковка)</option>
+          <option value="debt" ${reimbGroupVal === 'debt' ? 'selected' : ''}>💸 Очікує повернення (борг)</option>
+        </select>
       </div>
     `;
   }
