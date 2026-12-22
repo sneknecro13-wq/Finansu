@@ -565,6 +565,7 @@ const TG_KEY = 'finance-telegram-v1';
 const STARTING_BALANCE_KEY = 'finance-starting-balance-v1';
 const INVEST_START_KEY = 'finance-invest-starting-balance-v1';
 const USD_RATE_KEY = 'finance-usd-rate-v1';
+const SYNC_META_KEY = 'finance-sync-meta-v1';
 
 const TG_ICON_SVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" style="vertical-align:-3px; margin-right:4px;" xmlns="http://www.w3.org/2000/svg"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm4.64 6.8c-.15 1.58-.8 5.42-1.13 7.19-.14.75-.42 1-.68 1.03-.58.05-1.02-.38-1.58-.75-.88-.58-1.38-.94-2.23-1.5-.99-.65-.35-1.01.22-1.59.15-.15 2.71-2.48 2.76-2.69a.2.2 0 00-.05-.18c-.06-.05-.14-.03-.21-.02-.09.02-1.49.95-4.22 2.79-.4.27-.76.41-1.08.4-.36-.01-1.04-.2-1.55-.37-.63-.2-1.12-.31-1.08-.66.02-.18.27-.36.75-.55 2.92-1.27 4.86-2.11 5.83-2.51 2.78-1.16 3.35-1.36 3.73-1.36.08 0 .27.02.39.12.1.08.13.19.14.27-.01.06.01.24 0 .38z" fill="#2AABEE"/></svg>`;
 
@@ -647,6 +648,7 @@ let backupUrl = null;
 let syncTimer = null;
 let telegramConfig = null;
 let tgSyncTimer = null;
+let syncMeta = { cloudLastAt: null, cloudStatus: null, cloudError: null, tgLastAt: null, tgStatus: null, tgError: null };
 let showParkingHistory = false;
 let showDebtHistory = false;
 let showInvestHistory = false;
@@ -1060,14 +1062,150 @@ function scheduleCloudSync() {
   if (backupUrl) { clearTimeout(syncTimer); syncTimer = setTimeout(cloudSyncNow, 2500); }
 }
 
-async function cloudSyncNow() {
-  if (!backupUrl) return;
+function buildBackupPayload() {
+  return {
+    version: 2,
+    transactions,
+    customCategories,
+    deletedDefaultCategories,
+    categoryIcons,
+    investAssets,
+    investHistory,
+    startingBalance,
+    investStartingBalance,
+    usdRate,
+    usdRateMeta,
+    savedAt: new Date().toISOString()
+  };
+}
+
+function validateBackupPayload(parsed) {
+  if (!parsed || (typeof parsed !== 'object' && !Array.isArray(parsed))) {
+    return { ok: false, error: 'Невірний формат файлу бекапу' };
+  }
+  const txs = Array.isArray(parsed) ? parsed : parsed.transactions;
+  if (!Array.isArray(txs)) {
+    return { ok: false, error: 'У бекапі відсутній масив операцій (transactions)' };
+  }
+  const badTx = txs.find(t => !t || typeof t !== 'object' || typeof t.amount !== 'number' || !t.type || !t.date);
+  if (badTx) {
+    return { ok: false, error: 'Знайдено пошкоджений запис операції у бекапі' };
+  }
+  return {
+    ok: true,
+    txCount: txs.length,
+    assetCount: Array.isArray(parsed.investAssets) ? parsed.investAssets.length : 0,
+    savedAt: (!Array.isArray(parsed) && parsed.savedAt) ? parsed.savedAt : null
+  };
+}
+
+function formatSyncTime(iso) {
+  if (!iso) return '';
   try {
-    await fetch(backupUrl, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ transactions, customCategories, categoryIcons, investAssets, investHistory, startingBalance, investStartingBalance, savedAt: new Date().toISOString() })
-    });
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso);
+    return d.toLocaleString('uk-UA', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  } catch (e) { return String(iso); }
+}
+
+async function loadSyncMeta() {
+  try {
+    const raw = window.storage ? (await window.storage.get(SYNC_META_KEY, false))?.value : localStorage.getItem(SYNC_META_KEY);
+    if (raw) syncMeta = { ...syncMeta, ...JSON.parse(raw) };
+  } catch (e) {}
+  if (loaded) render();
+}
+
+async function saveSyncMeta(patchObj) {
+  syncMeta = { ...syncMeta, ...patchObj };
+  try {
+    if (window.storage) await window.storage.set(SYNC_META_KEY, JSON.stringify(syncMeta), false);
+    else localStorage.setItem(SYNC_META_KEY, JSON.stringify(syncMeta));
   } catch (e) { console.error(e); }
+}
+
+function mergeDefaultCategoriesIntoState() {
+  Object.keys(DEFAULT_CATS).forEach((type) => {
+    const existing = Array.isArray(customCategories[type]) ? customCategories[type] : [];
+    const deleted = Array.isArray(deletedDefaultCategories[type]) ? deletedDefaultCategories[type] : [];
+    deletedDefaultCategories[type] = deleted;
+    const defaultsToKeep = DEFAULT_CATS[type].filter((c) => !deleted.includes(c));
+    const addedDefaults = defaultsToKeep.filter((c) => !existing.includes(c));
+    customCategories[type] = existing.length
+      ? existing.concat(addedDefaults)
+      : defaultsToKeep.concat(existing.filter((c) => !DEFAULT_CATS[type].includes(c)));
+  });
+}
+
+async function persistAllState(triggerSync = false) {
+  try {
+    const pairs = [
+      [STORAGE_KEY, JSON.stringify(transactions)],
+      [STARTING_BALANCE_KEY, String(startingBalance)],
+      [INVEST_START_KEY, String(investStartingBalance)],
+      [CATS_KEY, JSON.stringify(customCategories)],
+      [DELETED_CATS_KEY, JSON.stringify(deletedDefaultCategories)],
+      [CATS_ICONS_KEY, JSON.stringify(categoryIcons)],
+      [INVEST_ASSETS_KEY, JSON.stringify(investAssets)],
+      [INVEST_HISTORY_KEY, JSON.stringify(investHistory)],
+      [USD_RATE_KEY, JSON.stringify(usdRateMeta)]
+    ];
+    for (const [k, v] of pairs) {
+      if (window.storage) await window.storage.set(k, v, false);
+      else localStorage.setItem(k, v);
+    }
+  } catch (e) { console.error(e); }
+  if (triggerSync) {
+    scheduleCloudSync();
+    scheduleTelegramSync();
+  }
+}
+
+async function applyBackupPayload(parsed, triggerSync = false) {
+  const isArr = Array.isArray(parsed);
+  transactions = isArr ? parsed : (parsed.transactions || []);
+  if (!isArr) {
+    if (typeof parsed.startingBalance === 'number') startingBalance = parsed.startingBalance;
+    if (typeof parsed.investStartingBalance === 'number') investStartingBalance = parsed.investStartingBalance;
+    if (parsed.customCategories && typeof parsed.customCategories === 'object') customCategories = parsed.customCategories;
+    if (parsed.deletedDefaultCategories && typeof parsed.deletedDefaultCategories === 'object') deletedDefaultCategories = parsed.deletedDefaultCategories;
+    if (parsed.categoryIcons && typeof parsed.categoryIcons === 'object') categoryIcons = { ...DEFAULT_CATEGORY_ICONS, ...parsed.categoryIcons };
+    if (Array.isArray(parsed.investAssets)) investAssets = parsed.investAssets;
+    if (Array.isArray(parsed.investHistory)) investHistory = parsed.investHistory;
+    if (typeof parsed.usdRate === 'number' && parsed.usdRate > 0) usdRate = parsed.usdRate;
+    if (parsed.usdRateMeta && typeof parsed.usdRateMeta === 'object' && parsed.usdRateMeta.rate > 0) {
+      usdRateMeta = parsed.usdRateMeta;
+      usdRate = parsed.usdRateMeta.rate;
+    }
+  }
+  mergeDefaultCategoriesIntoState();
+  await persistAllState(triggerSync);
+  render();
+}
+
+async function cloudSyncNow(manual = false) {
+  if (!backupUrl) {
+    if (manual) showToast('⚠️ Спочатку підключи хмару');
+    return false;
+  }
+  try {
+    const res = await fetch(backupUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(buildBackupPayload())
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    await saveSyncMeta({ cloudLastAt: new Date().toISOString(), cloudStatus: 'ok', cloudError: null });
+    if (manual) showToast('☁️ Бекап збережено в хмару!');
+    if (loaded) render();
+    return true;
+  } catch (e) {
+    console.error(e);
+    await saveSyncMeta({ cloudStatus: 'error', cloudError: String(e.message || e) });
+    if (manual) showToast('❌ Помилка хмарного бекапу');
+    if (loaded) render();
+    return false;
+  }
 }
 
 function setupCloudBackup() {
@@ -1098,16 +1236,17 @@ async function restoreFromCloud() {
   if (!backupUrl) { showToast('❌ Спочатку налаштуй підключення до хмари'); return; }
   try {
     const res = await fetch(backupUrl);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     const parsed = await res.json();
-    if (typeof parsed.startingBalance === 'number') saveStartingBalance(parsed.startingBalance);
-    if (typeof parsed.investStartingBalance === 'number') saveInvestStartingBalance(parsed.investStartingBalance);
-    transactions = parsed.transactions || [];
-    if (parsed.customCategories) customCategories = parsed.customCategories;
-    if (parsed.categoryIcons) { categoryIcons = { ...DEFAULT_CATEGORY_ICONS, ...parsed.categoryIcons }; saveCategoryIcons(); }
-    if (Array.isArray(parsed.investAssets)) investAssets = parsed.investAssets;
-    if (Array.isArray(parsed.investHistory)) investHistory = parsed.investHistory;
-    saveData(); saveCategories(); saveInvestments(); render();
-    showToast('✅ Дані повністю відновлено з хмари!');
+    const check = validateBackupPayload(parsed);
+    if (!check.ok) { showToast('❌ ' + check.error); return; }
+    modal = {
+      mode: 'restore_confirm',
+      source: 'хмари',
+      payload: parsed,
+      info: check
+    };
+    render();
   } catch (e) { showToast('❌ Не вдалося завантажити дані з хмари'); }
 }
 
@@ -1134,31 +1273,45 @@ function scheduleTelegramSync() {
   }
 }
 
-async function telegramSyncNow() {
-  if (!telegramConfig || !telegramConfig.token || !telegramConfig.chatId) return;
+async function telegramSyncNow(manual = false) {
+  if (!telegramConfig || !telegramConfig.token || !telegramConfig.chatId) {
+    if (manual) showToast('⚠️ Спочатку підключи Telegram');
+    return false;
+  }
   try {
-    const payload = JSON.stringify({ transactions, customCategories, categoryIcons, investAssets, investHistory, startingBalance, investStartingBalance, savedAt: new Date().toISOString() }, null, 2);
+    const payload = JSON.stringify(buildBackupPayload(), null, 2);
     const blob = new Blob([payload], { type: 'application/json' });
     const form = new FormData();
     form.append('chat_id', telegramConfig.chatId);
     form.append('document', blob, 'finance-backup.json');
     const res = await fetch(`https://api.telegram.org/bot${telegramConfig.token}/sendDocument`, { method: 'POST', body: form });
     const data = await res.json();
-    if (data?.result?.message_id) {
-      const prevMessageId = telegramConfig.lastMessageId;
-      telegramConfig.lastMessageId = data.result.message_id;
-      await saveTelegramConfig(telegramConfig);
-      if (prevMessageId) {
-        const delForm = new FormData();
-        delForm.append('chat_id', telegramConfig.chatId);
-        delForm.append('message_id', prevMessageId);
-        fetch(`https://api.telegram.org/bot${telegramConfig.token}/deleteMessage`, {
-          method: 'POST',
-          body: delForm
-        }).catch(() => {});
-      }
+    if (!res.ok || !data?.ok || !data?.result?.message_id) {
+      throw new Error(data?.description || ('HTTP ' + res.status));
     }
-  } catch (e) { console.error(e); }
+    const prevMessageId = telegramConfig.lastMessageId;
+    telegramConfig.lastMessageId = data.result.message_id;
+    await saveTelegramConfig(telegramConfig);
+    if (prevMessageId) {
+      const delForm = new FormData();
+      delForm.append('chat_id', telegramConfig.chatId);
+      delForm.append('message_id', prevMessageId);
+      fetch(`https://api.telegram.org/bot${telegramConfig.token}/deleteMessage`, {
+        method: 'POST',
+        body: delForm
+      }).catch(() => {});
+    }
+    await saveSyncMeta({ tgLastAt: new Date().toISOString(), tgStatus: 'ok', tgError: null });
+    if (manual) showToast('✅ Бекап надіслано в Telegram!');
+    if (loaded) render();
+    return true;
+  } catch (e) {
+    console.error(e);
+    await saveSyncMeta({ tgStatus: 'error', tgError: String(e.message || e) });
+    if (manual) showToast('❌ Помилка відправки в Telegram');
+    if (loaded) render();
+    return false;
+  }
 }
 
 function setupTelegram() {
@@ -1389,14 +1542,19 @@ function groupSum(list) {
   return Object.entries(map).sort((a, b) => b[1] - a[1]);
 }
 
-function forceAppUpdate() {
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.getRegistrations().then(function(registrations) {
-      for(let registration of registrations) registration.unregister();
-      showToast('🔄 Кеш очищено. Оновлюю сторінку...');
-      setTimeout(() => window.location.reload(true), 1500);
-    });
-  } else window.location.reload(true);
+async function forceAppUpdate() {
+  try {
+    if ('serviceWorker' in navigator) {
+      const registrations = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(registrations.map(r => r.unregister()));
+    }
+    if ('caches' in window) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map(k => caches.delete(k)));
+    }
+  } catch (e) { console.error(e); }
+  showToast('🔄 Кеш очищено. Оновлюю сторінку...');
+  setTimeout(() => window.location.reload(), 900);
 }
 
 /* ================== ПАРКОВКА ТА БОРГ (ОКРЕМІ ВЗАЄМОРОЗРАХУНКИ) ================== */
@@ -3383,8 +3541,15 @@ function render() {
       </div>
       <div class="backup-row">
         <button class="backup-btn" onclick="setupTelegram()">${TG_ICON_SVG}${telegramConfig ? 'Telegram підключено' : 'Підключити Telegram'}</button>
-        <button class="backup-btn" onclick="telegramSyncNow(); showToast('Відправлено в Telegram')">${TG_ICON_SVG} Надіслати зараз</button>
+        <button class="backup-btn" onclick="telegramSyncNow(true)">${TG_ICON_SVG} Надіслати зараз</button>
       </div>
+      ${(backupUrl || telegramConfig) ? `
+        <div style="font-size:11.5px; color:var(--text-tertiary); text-align:center; margin:-4px 0 12px; line-height:1.5;">
+          ${backupUrl ? `Хмара: ${syncMeta.cloudStatus === 'error' ? '<span style="color:var(--expense)">помилка</span>' : (syncMeta.cloudLastAt ? `<span style="color:var(--income)">${escapeHtml(formatSyncTime(syncMeta.cloudLastAt))}</span>` : 'ще не синхр.')}` : ''}
+          ${(backupUrl && telegramConfig) ? ' • ' : ''}
+          ${telegramConfig ? `Telegram: ${syncMeta.tgStatus === 'error' ? '<span style="color:var(--expense)">помилка</span>' : (syncMeta.tgLastAt ? `<span style="color:var(--income)">${escapeHtml(formatSyncTime(syncMeta.tgLastAt))}</span>` : 'ще не синхр.')}` : ''}
+        </div>
+      ` : ''}
       <div class="backup-row">
         <button class="backup-btn" onclick="forceAppUpdate()" style="color: var(--expense)">🔄 Оновити додаток (Скинути кеш)</button>
       </div>
@@ -3405,7 +3570,7 @@ function render() {
 }
 
 function exportData() {
-  const payload = { transactions, customCategories, categoryIcons, investAssets, investHistory, startingBalance, investStartingBalance };
+  const payload = buildBackupPayload();
   const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
   const a = document.createElement('a'); a.href = url; a.download = `finance-backup-${toLocalDateString(new Date())}.json`;
   document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
@@ -3418,34 +3583,51 @@ function importData(event) {
   reader.onload = () => {
     try {
       const parsed = JSON.parse(reader.result);
-      startingBalance = typeof parsed.startingBalance === 'number' ? parsed.startingBalance : 0;
-      saveStartingBalance(startingBalance);
-      investStartingBalance = typeof parsed.investStartingBalance === 'number' ? parsed.investStartingBalance : 0;
-      saveInvestStartingBalance(investStartingBalance);
-
-      transactions = Array.isArray(parsed) ? parsed : (parsed.transactions || []);
-      saveData();
-
-      if (parsed.customCategories) {
-        customCategories = parsed.customCategories;
-        saveCategories();
-      }
-      if (parsed.categoryIcons) {
-        categoryIcons = { ...DEFAULT_CATEGORY_ICONS, ...parsed.categoryIcons };
-        saveCategoryIcons();
-      }
-      if (Array.isArray(parsed.investAssets)) investAssets = parsed.investAssets;
-      if (Array.isArray(parsed.investHistory)) investHistory = parsed.investHistory;
-      saveInvestments();
-
+      const check = validateBackupPayload(parsed);
+      if (!check.ok) { showToast('❌ ' + check.error); return; }
+      modal = {
+        mode: 'restore_confirm',
+        source: 'файлу',
+        payload: parsed,
+        info: check
+      };
       render();
-      showToast('✅ Дані успішно відновлено начисто!');
     } catch (e) { showToast('❌ Не вдалося прочитати файл бекапу'); }
   };
   reader.readAsText(file); event.target.value = '';
 }
 
+async function confirmRestoreBackup() {
+  if (!modal || modal.mode !== 'restore_confirm') return;
+  const { payload, source } = modal;
+  modal = null;
+  await applyBackupPayload(payload, false);
+  showToast(`✅ Дані успішно відновлено з ${source}!`);
+}
+
 function renderModal() {
+  if (modal.mode === 'restore_confirm') {
+    const info = modal.info || { txCount: 0, assetCount: 0, savedAt: null };
+    return `
+    <div class="overlay" onclick="if(event.target===this) closeModal()">
+      <div class="sheet" style="max-width:400px; text-align:center;">
+        <div style="width:52px; height:52px; border-radius:50%; background:var(--accent-dim); color:var(--accent); display:flex; align-items:center; justify-content:center; font-size:26px; margin:0 auto 14px;">
+          ⬆
+        </div>
+        <h3 class="sheet-title" style="margin:0 0 6px; font-size:18px;">Відновити дані з ${escapeHtml(modal.source)}?</h3>
+        <p style="font-size:13px; color:var(--text-secondary); margin:0 0 14px; line-height:1.45;">
+          Поточні дані на цьому пристрої буде замінено.<br>
+          Операцій: <b>${info.txCount}</b> • Активів: <b>${info.assetCount}</b>
+          ${info.savedAt ? `<br>Дата бекапу: <b>${escapeHtml(formatSyncTime(info.savedAt))}</b>` : ''}
+        </p>
+        <div class="sheet-actions">
+          <button type="button" class="btn btn-cancel" onclick="closeModal()">Скасувати</button>
+          <button type="button" class="btn btn-confirm edit" onclick="confirmRestoreBackup()">Відновити</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
   if (modal.mode === 'setup_usd_rate') {
     return `
     <div class="overlay" onclick="if(event.target===this) closeModal()">
@@ -4263,7 +4445,7 @@ function renderModal() {
 
 function changeMonth(delta) { monthOffset += delta; render(); }
 
-loadUsdRate(); loadData(); loadBackupUrl(); loadTelegramConfig();
+loadUsdRate(); loadData(); loadBackupUrl(); loadTelegramConfig(); loadSyncMeta();
 if ('serviceWorker' in navigator) { navigator.serviceWorker.register('./sw.js').catch(err => console.warn(err)); }
 </script>
 </body>
