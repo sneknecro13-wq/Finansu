@@ -1,4 +1,4 @@
-const CACHE_NAME = 'finance-app-v14';
+const CACHE_NAME = 'finance-app-v15';
 const CORE_ASSETS = [
   './',
   './index.html',
