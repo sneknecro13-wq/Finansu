@@ -531,6 +531,23 @@
   .job-btn.del { flex: 0.3; color: var(--text-tertiary); }
   .job-btn:active { opacity: 0.8; }
 
+  /* Пошук і фільтри операцій */
+  .tx-search-wrap { display: flex; gap: 8px; margin-bottom: 10px; }
+  .tx-search-input {
+    flex: 1; background: var(--bg-elevated); border: 1px solid var(--stroke);
+    border-radius: var(--radius-sm); padding: 10px 12px; color: var(--text-primary);
+    font-size: 14px; font-family: 'IBM Plex Sans', sans-serif;
+  }
+  .tx-search-input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .tx-scope-btn {
+    background: var(--bg-elevated); border: 1px solid var(--stroke);
+    border-radius: var(--radius-sm); padding: 0 12px; color: var(--text-secondary);
+    font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    font-family: 'IBM Plex Sans', sans-serif;
+  }
+  .tx-scope-btn.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+  .tx-filter-count { font-size: 12px; color: var(--text-tertiary); margin: -4px 0 8px 2px; }
+
 </style>
 </head>
 <body>
@@ -700,6 +717,9 @@ let showExpenseCats = false;
 let jobsStatusFilter = 'all';
 let jobsCatFilter = 'all';
 let jobsPeriodMode = 'all';
+let txSearchQuery = '';
+let txTypeFilter = 'all'; // 'all' | 'income' | 'expense' | 'savings' | 'invest' | 'pending'
+let txScopeAll = false;
 
 function renderToast() {
   const root = document.getElementById('toast-root');
@@ -1555,6 +1575,122 @@ function executeDeleteCategory(type, cat) {
 }
 
 function txForMonth(key) { return transactions.filter(t => t.date.slice(0, 7) === key); }
+
+function getFilteredRecentTx(monthTx) {
+  const base = txScopeAll ? [...transactions] : [...monthTx];
+  const q = txSearchQuery.trim().toLowerCase();
+  return base.filter(t => {
+    if (txTypeFilter === 'income' && t.type !== 'income') return false;
+    if (txTypeFilter === 'expense' && t.type !== 'expense') return false;
+    if (txTypeFilter === 'savings' && t.type !== 'save' && t.type !== 'take') return false;
+    if (txTypeFilter === 'invest' && t.type !== 'invest_in' && t.type !== 'invest_out') return false;
+    if (txTypeFilter === 'pending' && t.status !== 'pending') return false;
+    if (q) {
+      const hay = [t.category, t.comment, t.date, t.jobLocation, t.jobDesc, String(t.amount)].filter(Boolean).join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  }).sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || String(b.id || '').localeCompare(String(a.id || '')));
+}
+
+function buildRecentTxRowsHtml(list) {
+  if (!list.length) {
+    return `<div class="empty-state">${(txSearchQuery || txTypeFilter !== 'all') ? 'Нічого не знайдено за фільтром' : (txScopeAll ? 'Немає операцій' : 'Немає операцій у цьому місяці')}</div>`;
+  }
+  return list.map(t => {
+    const isPending = t.status === 'pending';
+    const sign = isPending ? '⏳ ' : (t.type === 'income' || t.type === 'invest_out' ? '+' : t.type === 'expense' || t.type === 'invest_in' ? '−' : t.type === 'save' ? '🏦 ' : '↩ ');
+    const amtClass = isPending ? 'pending' : (t.type === 'income' || t.type === 'invest_out' ? 'income' : t.type === 'expense' || t.type === 'invest_in' ? 'expense' : '');
+    const extraTag = isParkingExpenseTx(t)
+      ? ' • <span style="color:var(--accent)">🅿️ парковка</span>'
+      : (isParkingRefundTx(t)
+        ? ' • <span style="color:var(--income)">↩️ повернення парковки</span>'
+        : (isDebtExpenseTx(t)
+          ? ' • <span style="color:var(--accent)">💸 борг</span>'
+          : (isDebtRefundTx(t)
+            ? ' • <span style="color:var(--income)">↩️ повернення боргу</span>'
+            : (t.type === 'invest_in'
+              ? ' • <span style="color:var(--accent)">📈 в інвестиції</span>'
+              : (t.type === 'invest_out' ? ' • <span style="color:var(--income)">📈 з інвестицій</span>' : '')))));
+    return `<div class="tx-row" data-id="${escapeHtml(t.id)}"><div class="tx-meta"><div class="tx-cat">${iconFor(t.category)} ${escapeHtml(t.category)} ${t.comment ? `<span style="font-size:12px;color:var(--text-secondary)">(${escapeHtml(t.comment)})</span>` : ''}</div><div class="tx-date">${escapeHtml(t.date)}${extraTag} ${isPending ? '• <i>не зараховано</i>' : ''}</div></div><div class="tx-right"><div class="list-item-amount ${amtClass}">${sign}${fmt(t.amount)} грн</div><button class="tx-btn edit-tx" data-id="${escapeHtml(t.id)}" title="Редагувати">✏️</button><button class="tx-btn del-tx" data-id="${escapeHtml(t.id)}" title="Видалити">✕</button></div></div>`;
+  }).join('');
+}
+
+function bindTxRowListeners(scopeEl = document) {
+  scopeEl.querySelectorAll('.edit-tx').forEach(btn => { btn.addEventListener('click', (e) => { e.stopPropagation(); openEditModal(btn.dataset.id); }); });
+  scopeEl.querySelectorAll('.confirm-btn').forEach(btn => { btn.addEventListener('click', (e) => { e.stopPropagation(); openConfirmModal(btn.dataset.id); }); });
+  scopeEl.querySelectorAll('.del-tx').forEach(btn => { btn.addEventListener('click', (e) => { e.stopPropagation(); deleteTransaction(btn.dataset.id); }); });
+  scopeEl.querySelectorAll('.tx-row[data-id]').forEach(row => { row.addEventListener('click', (e) => { if (e.target.closest('button')) return; openEditModal(row.dataset.id); }); });
+}
+
+function updateRecentTxListOnly() {
+  const container = document.getElementById('tx-list-container');
+  const countEl = document.getElementById('tx-filter-count');
+  if (!container) return;
+  const key = monthKey(currentMonthDate());
+  const filtered = getFilteredRecentTx(txForMonth(key));
+  container.innerHTML = buildRecentTxRowsHtml(filtered);
+  if (countEl) {
+    const hasFilter = Boolean(txSearchQuery.trim() || txTypeFilter !== 'all' || txScopeAll);
+    countEl.style.display = hasFilter ? 'block' : 'none';
+    if (hasFilter) {
+      const sumInc = filtered.filter(t => t.status !== 'pending' && t.type === 'income').reduce((s, t) => s + t.amount, 0);
+      const sumExp = filtered.filter(t => t.status !== 'pending' && t.type === 'expense').reduce((s, t) => s + t.amount, 0);
+      countEl.textContent = `Знайдено: ${filtered.length} зап.` + (sumInc ? ` • +${fmt(sumInc)} грн` : '') + (sumExp ? ` • −${fmt(sumExp)} грн` : '');
+    }
+  }
+  bindTxRowListeners(container);
+}
+
+function onTxSearchInput(val) {
+  txSearchQuery = val;
+  updateRecentTxListOnly();
+}
+
+function setTxTypeFilter(val) {
+  txTypeFilter = val;
+  render();
+}
+
+function toggleTxScope() {
+  txScopeAll = !txScopeAll;
+  render();
+}
+
+function csvCell(v) {
+  const s = String(v ?? '');
+  return '"' + s.replace(/"/g, '""') + '"';
+}
+
+function exportCsv() {
+  const typeLabels = { income: 'Дохід', expense: 'Витрата', save: 'Відкладено', take: 'Знято зі скарбнички', invest_in: 'В інвестиції', invest_out: 'З інвестицій' };
+  const headers = ['Дата', 'Тип', 'Статус', 'Категорія', 'Сума (грн)', 'Коментар', 'Взаєморозрахунки', 'Локація', 'Опис роботи'];
+  const sorted = [...transactions].sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+  const lines = [headers.map(csvCell).join(',')];
+  for (const t of sorted) {
+    const rg = getReimbGroup(t);
+    const reimbLabel = rg === 'parking' ? 'Парковка' : (rg === 'debt' ? 'Борг' : (t.isParkingRefund ? 'Повернення парковки' : (t.isDebtRefund ? 'Повернення боргу' : '')));
+    lines.push([
+      t.date || '',
+      typeLabels[t.type] || t.type,
+      t.status === 'pending' ? 'Очікується' : 'Підтверджено',
+      t.category || '',
+      (Number(t.amount) || 0).toFixed(2),
+      t.comment || '',
+      reimbLabel,
+      t.jobLocation || '',
+      t.jobDesc || ''
+    ].map(csvCell).join(','));
+  }
+  const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `finance-transactions-${toLocalDateString(new Date())}.csv`;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  showToast(`📊 Експортовано ${sorted.length} операцій у CSV`);
+}
 
 function groupSum(list) {
   const map = {}; list.forEach(t => { map[t.category] = (map[t.category] || 0) + t.amount; });
@@ -3372,7 +3508,7 @@ function render() {
     const maxIncomeCat = incomeGroups.length ? incomeGroups[0][1] : 0;
     const maxExpenseCat = expenseGroups.length ? expenseGroups[0][1] : 0;
     
-    const recentTx = [...monthTx].sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || String(b.id || '').localeCompare(String(a.id || '')));
+    const recentTx = getFilteredRecentTx(monthTx);
     const parkingStats = getParkingStats();
     const debtStats = getDebtStats();
     const isDebtView = activeReimbTab === 'debt';
@@ -3533,26 +3669,26 @@ function render() {
     htmlStr += `
       </section>
       <section class="list-section">
-        <h2 class="section-title">Останні операції</h2>
-        <div class="list-item scroll-area">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+          <h2 class="section-title" style="margin:0;">Останні операції</h2>
+          <button type="button" class="backup-btn" style="flex:0; padding:5px 10px; font-size:12px;" onclick="exportCsv()">📊 CSV</button>
+        </div>
+        <div class="tx-search-wrap">
+          <input type="search" class="tx-search-input" id="tx-search-input" value="${escapeHtml(txSearchQuery)}" oninput="onTxSearchInput(this.value)" placeholder="🔍 Пошук: категорія, коментар, сума, дата…">
+          <button type="button" class="tx-scope-btn ${txScopeAll ? 'active' : ''}" onclick="toggleTxScope()">${txScopeAll ? 'Весь час' : 'Місяць'}</button>
+        </div>
+        <div class="jobs-filter-bar" style="margin-bottom:8px;">
+          <button type="button" class="jobs-filter-chip ${txTypeFilter === 'all' ? 'active' : ''}" onclick="setTxTypeFilter('all')">Усі</button>
+          <button type="button" class="jobs-filter-chip ${txTypeFilter === 'income' ? 'active' : ''}" onclick="setTxTypeFilter('income')">Дохід</button>
+          <button type="button" class="jobs-filter-chip ${txTypeFilter === 'expense' ? 'active' : ''}" onclick="setTxTypeFilter('expense')">Витрата</button>
+          <button type="button" class="jobs-filter-chip ${txTypeFilter === 'savings' ? 'active' : ''}" onclick="setTxTypeFilter('savings')">Скарбничка</button>
+          <button type="button" class="jobs-filter-chip ${txTypeFilter === 'invest' ? 'active' : ''}" onclick="setTxTypeFilter('invest')">Інвестиції</button>
+          <button type="button" class="jobs-filter-chip ${txTypeFilter === 'pending' ? 'active' : ''}" onclick="setTxTypeFilter('pending')">⏳ Очікувані</button>
+        </div>
+        ${(txSearchQuery || txTypeFilter !== 'all' || txScopeAll) ? `<div class="tx-filter-count" id="tx-filter-count">Знайдено: ${recentTx.length} зап.</div>` : `<div class="tx-filter-count" id="tx-filter-count" style="display:none;"></div>`}
+        <div class="list-item scroll-area" id="tx-list-container">
     `;
-    htmlStr += recentTx.length ? recentTx.map(t => {
-      const isPending = t.status === 'pending';
-      const sign = isPending ? '⏳ ' : (t.type === 'income' || t.type === 'invest_out' ? '+' : t.type === 'expense' || t.type === 'invest_in' ? '−' : t.type === 'save' ? '🏦 ' : '↩ ');
-      const amtClass = isPending ? 'pending' : (t.type === 'income' || t.type === 'invest_out' ? 'income' : t.type === 'expense' || t.type === 'invest_in' ? 'expense' : '');
-      const extraTag = isParkingExpenseTx(t)
-        ? ' • <span style="color:var(--accent)">🅿️ парковка</span>'
-        : (isParkingRefundTx(t)
-          ? ' • <span style="color:var(--income)">↩️ повернення парковки</span>'
-          : (isDebtExpenseTx(t)
-            ? ' • <span style="color:var(--accent)">💸 борг</span>'
-            : (isDebtRefundTx(t)
-              ? ' • <span style="color:var(--income)">↩️ повернення боргу</span>'
-              : (t.type === 'invest_in'
-                ? ' • <span style="color:var(--accent)">📈 в інвестиції</span>'
-                : (t.type === 'invest_out' ? ' • <span style="color:var(--income)">📈 з інвестицій</span>' : '')))));
-      return `<div class="tx-row" data-id="${escapeHtml(t.id)}"><div class="tx-meta"><div class="tx-cat">${iconFor(t.category)} ${escapeHtml(t.category)} ${t.comment ? `<span style="font-size:12px;color:var(--text-secondary)">(${escapeHtml(t.comment)})</span>` : ''}</div><div class="tx-date">${escapeHtml(t.date)}${extraTag} ${isPending ? '• <i>не зараховано</i>' : ''}</div></div><div class="tx-right"><div class="list-item-amount ${amtClass}">${sign}${fmt(t.amount)} грн</div><button class="tx-btn edit-tx" data-id="${escapeHtml(t.id)}" title="Редагувати">✏️</button><button class="tx-btn del-tx" data-id="${escapeHtml(t.id)}" title="Видалити">✕</button></div></div>`;
-    }).join('') : '<div class="empty-state">Немає операцій у цьому місяці</div>';
+    htmlStr += buildRecentTxRowsHtml(recentTx);
     htmlStr += `
         </div>
       </section>
@@ -3587,10 +3723,7 @@ function render() {
 
   app.innerHTML = htmlStr;
 
-  document.querySelectorAll('.edit-tx').forEach(btn => { btn.addEventListener('click', (e) => { e.stopPropagation(); openEditModal(btn.dataset.id); }); });
-  document.querySelectorAll('.confirm-btn').forEach(btn => { btn.addEventListener('click', (e) => { e.stopPropagation(); openConfirmModal(btn.dataset.id); }); });
-  document.querySelectorAll('.del-tx').forEach(btn => { btn.addEventListener('click', (e) => { e.stopPropagation(); deleteTransaction(btn.dataset.id); }); });
-  document.querySelectorAll('.tx-row[data-id]').forEach(row => { row.addEventListener('click', (e) => { if (e.target.closest('button')) return; openEditModal(row.dataset.id); }); });
+  bindTxRowListeners(app);
   renderModalOnly();
   renderToast();
 }
