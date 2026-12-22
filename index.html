@@ -3,7 +3,7 @@
 <head>
 <meta name="robots" content="noindex, nofollow">
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>Фінанси</title>
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#14161c">
@@ -535,6 +535,8 @@
 </head>
 <body>
 <div id="app"><div class="loading-msg">Завантаження…</div></div>
+<div id="modal-root"></div>
+<div id="toast-root"></div>
 
 <script>
 window.onerror = function(msg, url, line, col, error) {
@@ -566,6 +568,47 @@ const STARTING_BALANCE_KEY = 'finance-starting-balance-v1';
 const INVEST_START_KEY = 'finance-invest-starting-balance-v1';
 const USD_RATE_KEY = 'finance-usd-rate-v1';
 const SYNC_META_KEY = 'finance-sync-meta-v1';
+
+const store = {
+  async get(key, fallback = null) {
+    try {
+      if (window.storage) {
+        const res = await window.storage.get(key, false);
+        return res ? res.value : fallback;
+      }
+      const val = localStorage.getItem(key);
+      return val !== null ? val : fallback;
+    } catch (e) { return fallback; }
+  },
+  async getJson(key, fallback) {
+    const raw = await this.get(key, null);
+    if (!raw) return fallback;
+    try { return JSON.parse(raw); } catch (e) { return fallback; }
+  },
+  async set(key, value) {
+    try {
+      if (window.storage) await window.storage.set(key, value, false);
+      else localStorage.setItem(key, value);
+    } catch (e) { console.error(e); }
+  },
+  async setJson(key, obj) {
+    await this.set(key, JSON.stringify(obj));
+  },
+  async remove(key) {
+    try {
+      if (window.storage) await window.storage.set(key, '', false);
+      else localStorage.removeItem(key);
+    } catch (e) { console.error(e); }
+  }
+};
+
+function getReimbGroup(t) {
+  if (!t) return null;
+  if (t.reimbGroup === 'parking' || t.reimbGroup === 'debt') return t.reimbGroup;
+  if (Boolean(t.isDebt) && !t.isParking && !t.isParkingRefund) return 'debt';
+  if (Boolean(t.isParking) && !t.isDebt && !t.isDebtRefund) return 'parking';
+  return null;
+}
 
 const TG_ICON_SVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" style="vertical-align:-3px; margin-right:4px;" xmlns="http://www.w3.org/2000/svg"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm4.64 6.8c-.15 1.58-.8 5.42-1.13 7.19-.14.75-.42 1-.68 1.03-.58.05-1.02-.38-1.58-.75-.88-.58-1.38-.94-2.23-1.5-.99-.65-.35-1.01.22-1.59.15-.15 2.71-2.48 2.76-2.69a.2.2 0 00-.05-.18c-.06-.05-.14-.03-.21-.02-.09.02-1.49.95-4.22 2.79-.4.27-.76.41-1.08.4-.36-.01-1.04-.2-1.55-.37-.63-.2-1.12-.31-1.08-.66.02-.18.27-.36.75-.55 2.92-1.27 4.86-2.11 5.83-2.51 2.78-1.16 3.35-1.36 3.73-1.36.08 0 .27.02.39.12.1.08.13.19.14.27-.01.06.01.24 0 .38z" fill="#2AABEE"/></svg>`;
 
@@ -658,13 +701,19 @@ let jobsStatusFilter = 'all';
 let jobsCatFilter = 'all';
 let jobsPeriodMode = 'all';
 
+function renderToast() {
+  const root = document.getElementById('toast-root');
+  if (!root) return;
+  root.innerHTML = toast ? `<div class="toast">${escapeHtml(toast)}</div>` : '';
+}
+
 function showToast(msg) {
   toast = msg;
-  render();
+  renderToast();
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toast = null;
-    render();
+    renderToast();
   }, 3000);
 }
 
@@ -700,29 +749,15 @@ function valToUah(val, currency) {
 async function saveUsdRate(meta) {
   usdRate = meta.rate;
   usdRateMeta = meta;
-  try {
-    if (window.storage) await window.storage.set(USD_RATE_KEY, JSON.stringify(meta), false);
-    else localStorage.setItem(USD_RATE_KEY, JSON.stringify(meta));
-  } catch (e) { console.error(e); }
+  await store.setJson(USD_RATE_KEY, meta);
 }
 
 async function loadUsdRate() {
-  try {
-    let raw = null;
-    if (window.storage) {
-      const res = await window.storage.get(USD_RATE_KEY, false);
-      raw = res ? res.value : null;
-    } else {
-      raw = localStorage.getItem(USD_RATE_KEY);
-    }
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && parsed.rate > 0) {
-        usdRate = parsed.rate;
-        usdRateMeta = parsed;
-      }
-    }
-  } catch (e) {}
+  const parsed = await store.getJson(USD_RATE_KEY, null);
+  if (parsed && parsed.rate > 0) {
+    usdRate = parsed.rate;
+    usdRateMeta = parsed;
+  }
   fetchLiveUsdRate(false);
 }
 
@@ -820,99 +855,24 @@ function toLocalDateString(d) {
 }
 
 async function loadData() {
-  try {
-    if (window.storage) {
-      const res = await window.storage.get(STORAGE_KEY, false);
-      transactions = res ? JSON.parse(res.value) : [];
-    } else {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      transactions = raw ? JSON.parse(raw) : [];
-    }
-  } catch (e) { transactions = []; }
+  transactions = await store.getJson(STORAGE_KEY, []);
+  if (!Array.isArray(transactions)) transactions = [];
+  startingBalance = parseFloat(await store.get(STARTING_BALANCE_KEY, '0')) || 0;
+  customCategories = await store.getJson(CATS_KEY, { income: [], expense: [], save: [], take: [] });
+  if (!customCategories || typeof customCategories !== 'object') customCategories = { income: [], expense: [], save: [], take: [] };
+  const savedIcons = await store.getJson(CATS_ICONS_KEY, null);
+  categoryIcons = savedIcons ? { ...DEFAULT_CATEGORY_ICONS, ...savedIcons } : { ...DEFAULT_CATEGORY_ICONS };
+  investAssets = await store.getJson(INVEST_ASSETS_KEY, []);
+  if (!Array.isArray(investAssets)) investAssets = [];
+  investHistory = await store.getJson(INVEST_HISTORY_KEY, []);
+  if (!Array.isArray(investHistory)) investHistory = [];
+  investStartingBalance = parseFloat(await store.get(INVEST_START_KEY, '0')) || 0;
+  deletedDefaultCategories = await store.getJson(DELETED_CATS_KEY, {});
+  if (!deletedDefaultCategories || typeof deletedDefaultCategories !== 'object') deletedDefaultCategories = {};
 
-  try {
-    if (window.storage) {
-      const res = await window.storage.get(STARTING_BALANCE_KEY, false);
-      startingBalance = res ? parseFloat(res.value) || 0 : 0;
-    } else {
-      startingBalance = parseFloat(localStorage.getItem(STARTING_BALANCE_KEY)) || 0;
-    }
-  } catch (e) { startingBalance = 0; }
-
-  try {
-    if (window.storage) {
-      const res = await window.storage.get(CATS_KEY, false);
-      customCategories = res ? JSON.parse(res.value) : { income: [], expense: [], save: [], take: [] };
-    } else {
-      const raw = localStorage.getItem(CATS_KEY);
-      customCategories = raw ? JSON.parse(raw) : { income: [], expense: [], save: [], take: [] };
-    }
-  } catch (e) { customCategories = { income: [], expense: [], save: [], take: [] }; }
-
-  try {
-    if (window.storage) {
-      const res = await window.storage.get(CATS_ICONS_KEY, false);
-      categoryIcons = res ? { ...DEFAULT_CATEGORY_ICONS, ...JSON.parse(res.value) } : { ...DEFAULT_CATEGORY_ICONS };
-    } else {
-      const raw = localStorage.getItem(CATS_ICONS_KEY);
-      categoryIcons = raw ? { ...DEFAULT_CATEGORY_ICONS, ...JSON.parse(raw) } : { ...DEFAULT_CATEGORY_ICONS };
-    }
-  } catch (e) { categoryIcons = { ...DEFAULT_CATEGORY_ICONS }; }
-
-  try {
-    if (window.storage) {
-      const res = await window.storage.get(INVEST_ASSETS_KEY, false);
-      investAssets = res ? JSON.parse(res.value) : [];
-    } else {
-      const raw = localStorage.getItem(INVEST_ASSETS_KEY);
-      investAssets = raw ? JSON.parse(raw) : [];
-    }
-  } catch (e) { investAssets = []; }
-
-  try {
-    if (window.storage) {
-      const res = await window.storage.get(INVEST_HISTORY_KEY, false);
-      investHistory = res ? JSON.parse(res.value) : [];
-    } else {
-      const raw = localStorage.getItem(INVEST_HISTORY_KEY);
-      investHistory = raw ? JSON.parse(raw) : [];
-    }
-  } catch (e) { investHistory = []; }
-
-  try {
-    if (window.storage) {
-      const res = await window.storage.get(INVEST_START_KEY, false);
-      investStartingBalance = res ? parseFloat(res.value) || 0 : 0;
-    } else {
-      investStartingBalance = parseFloat(localStorage.getItem(INVEST_START_KEY)) || 0;
-    }
-  } catch (e) { investStartingBalance = 0; }
-
-  try {
-    if (window.storage) {
-      const res = await window.storage.get(DELETED_CATS_KEY, false);
-      deletedDefaultCategories = res ? JSON.parse(res.value) : {};
-    } else {
-      const raw = localStorage.getItem(DELETED_CATS_KEY);
-      deletedDefaultCategories = raw ? JSON.parse(raw) : {};
-    }
-    if (!deletedDefaultCategories || typeof deletedDefaultCategories !== 'object') deletedDefaultCategories = {};
-  } catch (e) { deletedDefaultCategories = {}; }
-
-  let seeded = false;
-  Object.keys(DEFAULT_CATS).forEach((type) => {
-    const existing = Array.isArray(customCategories[type]) ? customCategories[type] : [];
-    const deleted = Array.isArray(deletedDefaultCategories[type]) ? deletedDefaultCategories[type] : [];
-    deletedDefaultCategories[type] = deleted;
-    if (!Array.isArray(customCategories[type])) seeded = true;
-    const defaultsToKeep = DEFAULT_CATS[type].filter((c) => !deleted.includes(c));
-    const merged = defaultsToKeep.concat(existing.filter((c) => !DEFAULT_CATS[type].includes(c)));
-    const addedDefaults = defaultsToKeep.filter((c) => !existing.includes(c));
-    const finalList = existing.concat(addedDefaults);
-    if (finalList.length !== existing.length || !Array.isArray(customCategories[type])) seeded = true;
-    customCategories[type] = existing.length ? finalList : merged;
-  });
-  if (seeded) saveCategories();
+  const before = JSON.stringify(customCategories);
+  mergeDefaultCategoriesIntoState();
+  if (JSON.stringify(customCategories) !== before) saveCategories();
   loaded = true;
   render();
 }
@@ -983,13 +943,54 @@ function switchReimbTab(tab) {
   render();
 }
 
+function captureTxModalDraft() {
+  const form = document.querySelector('#modal-root form');
+  if (!form || !modal) return null;
+  return {
+    amount: form.amount ? form.amount.value : '',
+    date: form['tx-date'] ? form['tx-date'].value : '',
+    comment: form['tx-comment'] ? form['tx-comment'].value : '',
+    category: form.category ? form.category.value : '',
+    customCat: form['custom-category'] ? form['custom-category'].value : '',
+    customIcon: form['custom-cat-icon'] ? form['custom-cat-icon'].value : '📌',
+    isPending: form['is-pending'] ? form['is-pending'].checked : false,
+    reimbGroup: form['reimb-group'] ? form['reimb-group'].value : 'none'
+  };
+}
+
+function restoreTxModalDraft(draft) {
+  if (!draft) return;
+  const form = document.querySelector('#modal-root form');
+  if (!form) return;
+  if (form.amount && draft.amount !== '') form.amount.value = draft.amount;
+  if (form['tx-date'] && draft.date) form['tx-date'].value = draft.date;
+  if (form['tx-comment'] && draft.comment !== undefined) form['tx-comment'].value = draft.comment;
+  if (form['is-pending']) form['is-pending'].checked = Boolean(draft.isPending);
+  if (form['reimb-group'] && draft.reimbGroup) form['reimb-group'].value = draft.reimbGroup;
+  if (draft.category === '__custom__') {
+    const customBtn = document.getElementById('chip-custom-btn');
+    if (customBtn) selectCategory(customBtn, '__custom__');
+    if (form['custom-category']) form['custom-category'].value = draft.customCat || '';
+    const iconBtn = document.getElementById('custom-cat-icon-btn');
+    const iconHidden = document.getElementById('custom-cat-icon-hidden');
+    if (iconBtn) iconBtn.textContent = draft.customIcon || '📌';
+    if (iconHidden) iconHidden.value = draft.customIcon || '📌';
+  } else if (draft.category) {
+    const matchBtn = Array.from(document.querySelectorAll('#chip-grid .chip-select')).find(b => b.dataset.cat === draft.category);
+    if (matchBtn) selectCategory(matchBtn, draft.category);
+  }
+}
+
 function openIconPicker(cat) {
+  if (modal && modal.mode !== 'icon_picker') {
+    modal.draft = captureTxModalDraft();
+  }
   modal = {
     mode: 'icon_picker',
     category: cat,
     prevModal: modal
   };
-  render();
+  renderModalOnly();
 }
 
 function selectIconForCategory(cat, icon) {
@@ -997,9 +998,10 @@ function selectIconForCategory(cat, icon) {
   categoryIcons[cat] = icon;
   saveCategoryIcons();
   showToast(`✅ Іконку для «${cat}» змінено на ${icon}`);
-  if (modal && modal.prevModal) modal = modal.prevModal;
-  else modal = null;
+  const prev = modal && modal.prevModal ? modal.prevModal : null;
+  modal = prev;
   render();
+  if (prev && prev.draft) restoreTxModalDraft(prev.draft);
 }
 
 function handlePresetIconClick(ic) {
@@ -1024,17 +1026,17 @@ function submitIconPickerForm(e) {
 }
 
 function pickCustomIcon(ic) {
-  const btn = document.getElementById('custom-cat-icon-btn');
-  const hidden = document.getElementById('custom-cat-icon-hidden');
-  if (btn) btn.textContent = ic;
-  if (hidden) hidden.value = ic;
+  if (modal && modal.prevModal && modal.prevModal.draft) {
+    modal.prevModal.draft.customIcon = ic;
+  }
   closeIconPicker();
 }
 
 function closeIconPicker() {
-  if (modal && modal.prevModal) modal = modal.prevModal;
-  else modal = null;
-  render();
+  const prev = modal && modal.prevModal ? modal.prevModal : null;
+  modal = prev;
+  renderModalOnly();
+  if (prev && prev.draft) restoreTxModalDraft(prev.draft);
 }
 
 async function loadBackupUrl() {
@@ -1515,12 +1517,23 @@ function executeDelete(id, returnToPending, parentPendingId) {
 }
 
 function deleteCategory(type, cat) {
+  if (modal && modal.mode !== 'delete_cat_confirm') {
+    modal.draft = captureTxModalDraft();
+  }
   modal = {
     mode: 'delete_cat_confirm',
     catType: type,
-    catName: cat
+    catName: cat,
+    prevModal: modal && modal.mode !== 'delete_cat_confirm' ? modal : null
   };
-  render();
+  renderModalOnly();
+}
+
+function cancelDeleteCategory() {
+  const prev = modal && modal.prevModal ? modal.prevModal : null;
+  modal = prev;
+  renderModalOnly();
+  if (prev && prev.draft) restoreTxModalDraft(prev.draft);
 }
 
 function executeDeleteCategory(type, cat) {
@@ -1531,7 +1544,13 @@ function executeDeleteCategory(type, cat) {
     deletedDefaultCategories[type] = delList;
   }
   saveCategories();
-  closeModal();
+  const prev = modal && modal.prevModal ? modal.prevModal : null;
+  if (prev && prev.draft && prev.draft.category === cat) {
+    prev.draft.category = (customCategories[type] || [])[0] || '';
+  }
+  modal = prev;
+  render();
+  if (prev && prev.draft) restoreTxModalDraft(prev.draft);
   showToast(`🗑️ Категорію «${cat}» видалено`);
 }
 
@@ -1559,7 +1578,7 @@ async function forceAppUpdate() {
 
 /* ================== ПАРКОВКА ТА БОРГ (ОКРЕМІ ВЗАЄМОРОЗРАХУНКИ) ================== */
 function isParkingExpenseTx(t) {
-  return Boolean(t.isParking) && !t.isDebt && !t.isDebtRefund;
+  return getReimbGroup(t) === 'parking' && !t.isParkingRefund && !t.isDebtRefund;
 }
 
 function isParkingRefundTx(t) {
@@ -1567,7 +1586,7 @@ function isParkingRefundTx(t) {
 }
 
 function isDebtExpenseTx(t) {
-  return Boolean(t.isDebt) && !t.isParking && !t.isParkingRefund;
+  return getReimbGroup(t) === 'debt' && !t.isParkingRefund && !t.isDebtRefund;
 }
 
 function isDebtRefundTx(t) {
@@ -2681,7 +2700,15 @@ function openConfirmModal(txId) {
   }, 100);
 }
 
-function closeModal() { modal = null; render(); }
+function closeModal() { modal = null; renderModalOnly(); }
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && modal) {
+    if (modal.mode === 'icon_picker') closeIconPicker();
+    else if (modal.mode === 'delete_cat_confirm') cancelDeleteCategory();
+    else closeModal();
+  }
+});
 
 function selectCategory(btn, value) {
   document.querySelectorAll('#chip-grid .chip').forEach(c => c.classList.remove('active'));
@@ -2788,7 +2815,8 @@ function submitModal(e) {
   }
 
   const targetStatus = isPending ? 'pending' : 'confirmed';
-  const newFields = { amount, category, date: dateStr, status: targetStatus, comment, isParking, isParkingRefund, isDebt, isDebtRefund };
+  const reimbGroup = isDebt ? 'debt' : (isParking ? 'parking' : null);
+  const newFields = { amount, category, date: dateStr, status: targetStatus, comment, isParking, isParkingRefund, isDebt, isDebtRefund, reimbGroup };
 
   const isConfirm = modal.mode === 'confirm';
   let isPartialConfirm = false;
@@ -3557,15 +3585,20 @@ function render() {
     `;
   }
 
-  if (modal) { htmlStr += renderModal(); }
-  if (toast) { htmlStr += `<div class="toast">${escapeHtml(toast)}</div>`; }
-
   app.innerHTML = htmlStr;
 
   document.querySelectorAll('.edit-tx').forEach(btn => { btn.addEventListener('click', (e) => { e.stopPropagation(); openEditModal(btn.dataset.id); }); });
   document.querySelectorAll('.confirm-btn').forEach(btn => { btn.addEventListener('click', (e) => { e.stopPropagation(); openConfirmModal(btn.dataset.id); }); });
   document.querySelectorAll('.del-tx').forEach(btn => { btn.addEventListener('click', (e) => { e.stopPropagation(); deleteTransaction(btn.dataset.id); }); });
   document.querySelectorAll('.tx-row[data-id]').forEach(row => { row.addEventListener('click', (e) => { if (e.target.closest('button')) return; openEditModal(row.dataset.id); }); });
+  renderModalOnly();
+  renderToast();
+}
+
+function renderModalOnly() {
+  const root = document.getElementById('modal-root');
+  if (!root) return;
+  root.innerHTML = modal ? renderModal() : '';
   attachModalListeners();
 }
 
@@ -4293,7 +4326,7 @@ function renderModal() {
           Ви дійсно хочете видалити категорію <b>«${iconFor(cat)} ${escapeHtml(cat)}»</b>? Існуючі операції з нею збережуться.
         </p>
         <div class="sheet-actions">
-          <button type="button" class="btn btn-cancel" onclick="closeModal()">Скасувати</button>
+          <button type="button" class="btn btn-cancel" onclick="cancelDeleteCategory()">Скасувати</button>
           <button type="button" class="btn btn-danger" style="background:var(--expense); color:#14161c; font-weight:700;" onclick="executeDeleteCategory(modal.catType, modal.catName)">Видалити</button>
         </div>
       </div>
