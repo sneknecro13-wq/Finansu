@@ -548,6 +548,33 @@
   .tx-scope-btn.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
   .tx-filter-count { font-size: 12px; color: var(--text-tertiary); margin: -4px 0 8px 2px; }
 
+  /* Графіки, бюджети та регулярні операції */
+  .chart-card {
+    background: var(--bg-elevated); border: 1px solid var(--stroke);
+    border-radius: var(--radius-md); padding: 14px 12px 12px; margin-bottom: 10px;
+  }
+  .chart-legend {
+    display: flex; gap: 14px; justify-content: center; font-size: 12px;
+    color: var(--text-secondary); margin-top: 8px;
+  }
+  .chart-dot { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+  .donut-wrap { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; justify-content: center; }
+  .donut-legend { flex: 1; min-width: 150px; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
+  .donut-leg-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .bar-fill.warn { background: var(--accent) !important; }
+  .bar-fill.over { background: var(--expense) !important; }
+  .budget-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-secondary); margin: 4px 0 6px; gap: 8px; }
+  .budget-meta .over-txt { color: var(--expense); font-weight: 600; }
+  .budget-meta .warn-txt { color: var(--accent); font-weight: 600; }
+  .rec-row {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 10px 0; border-bottom: 1px solid var(--stroke);
+  }
+  .rec-row:last-child { border-bottom: none; }
+  .rec-badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; font-weight: 600; }
+  .rec-badge.done { background: var(--income-dim); color: var(--income); }
+  .rec-badge.due { background: var(--accent-dim); color: var(--accent); }
+
 </style>
 </head>
 <body>
@@ -585,6 +612,8 @@ const STARTING_BALANCE_KEY = 'finance-starting-balance-v1';
 const INVEST_START_KEY = 'finance-invest-starting-balance-v1';
 const USD_RATE_KEY = 'finance-usd-rate-v1';
 const SYNC_META_KEY = 'finance-sync-meta-v1';
+const BUDGETS_KEY = 'finance-category-budgets-v1';
+const RECURRING_KEY = 'finance-recurring-v1';
 
 const store = {
   async get(key, fallback = null) {
@@ -720,6 +749,10 @@ let jobsPeriodMode = 'all';
 let txSearchQuery = '';
 let txTypeFilter = 'all'; // 'all' | 'income' | 'expense' | 'savings' | 'invest' | 'pending'
 let txScopeAll = false;
+let categoryBudgets = {};
+let recurringItems = [];
+let showChartPanel = false;
+let showRecurringPanel = false;
 
 function renderToast() {
   const root = document.getElementById('toast-root');
@@ -889,6 +922,10 @@ async function loadData() {
   investStartingBalance = parseFloat(await store.get(INVEST_START_KEY, '0')) || 0;
   deletedDefaultCategories = await store.getJson(DELETED_CATS_KEY, {});
   if (!deletedDefaultCategories || typeof deletedDefaultCategories !== 'object') deletedDefaultCategories = {};
+  categoryBudgets = await store.getJson(BUDGETS_KEY, {});
+  if (!categoryBudgets || typeof categoryBudgets !== 'object') categoryBudgets = {};
+  recurringItems = await store.getJson(RECURRING_KEY, []);
+  if (!Array.isArray(recurringItems)) recurringItems = [];
 
   const before = JSON.stringify(customCategories);
   mergeDefaultCategoriesIntoState();
@@ -1097,6 +1134,8 @@ function buildBackupPayload() {
     investStartingBalance,
     usdRate,
     usdRateMeta,
+    categoryBudgets,
+    recurringItems,
     savedAt: new Date().toISOString()
   };
 }
@@ -1170,7 +1209,9 @@ async function persistAllState(triggerSync = false) {
       [CATS_ICONS_KEY, JSON.stringify(categoryIcons)],
       [INVEST_ASSETS_KEY, JSON.stringify(investAssets)],
       [INVEST_HISTORY_KEY, JSON.stringify(investHistory)],
-      [USD_RATE_KEY, JSON.stringify(usdRateMeta)]
+      [USD_RATE_KEY, JSON.stringify(usdRateMeta)],
+      [BUDGETS_KEY, JSON.stringify(categoryBudgets)],
+      [RECURRING_KEY, JSON.stringify(recurringItems)]
     ];
     for (const [k, v] of pairs) {
       if (window.storage) await window.storage.set(k, v, false);
@@ -1199,6 +1240,8 @@ async function applyBackupPayload(parsed, triggerSync = false) {
       usdRateMeta = parsed.usdRateMeta;
       usdRate = parsed.usdRateMeta.rate;
     }
+    if (parsed.categoryBudgets && typeof parsed.categoryBudgets === 'object') categoryBudgets = parsed.categoryBudgets;
+    if (Array.isArray(parsed.recurringItems)) recurringItems = parsed.recurringItems;
   }
   mergeDefaultCategoriesIntoState();
   await persistAllState(triggerSync);
@@ -1690,6 +1733,249 @@ function exportCsv() {
   document.body.appendChild(a); a.click(); document.body.removeChild(a);
   URL.revokeObjectURL(url);
   showToast(`📊 Експортовано ${sorted.length} операцій у CSV`);
+}
+
+/* ================== БЮДЖЕТИ, РЕГУЛЯРНІ ОПЕРАЦІЇ ТА ГРАФІКИ ================== */
+async function saveBudgets() {
+  await store.setJson(BUDGETS_KEY, categoryBudgets);
+  scheduleCloudSync();
+  scheduleTelegramSync();
+}
+
+async function saveRecurring() {
+  await store.setJson(RECURRING_KEY, recurringItems);
+  scheduleCloudSync();
+  scheduleTelegramSync();
+}
+
+function toggleChartPanel() { showChartPanel = !showChartPanel; render(); }
+function toggleRecurringPanel() { showRecurringPanel = !showRecurringPanel; render(); }
+
+function openBudgetsModal() {
+  modal = { mode: 'setup_budgets' };
+  renderModalOnly();
+}
+
+function submitBudgets(e) {
+  e.preventDefault();
+  const form = e.target;
+  const next = {};
+  const cats = customCategories.expense || [];
+  cats.forEach(cat => {
+    const inp = form.querySelector(`[data-budget-cat="${CSS.escape(cat)}"]`);
+    if (!inp) return;
+    const raw = inp.value.trim().replace(',', '.').replace(/[^0-9.]/g, '');
+    const val = parseFloat(raw);
+    if (val > 0) next[cat] = Math.round(val);
+  });
+  categoryBudgets = next;
+  saveBudgets();
+  closeModal();
+  render();
+  showToast('🎯 Місячні ліміти збережено!');
+}
+
+function openAddRecurringModal() {
+  modal = { mode: 'recurring_add' };
+  renderModalOnly();
+}
+
+function submitAddRecurring(e) {
+  e.preventDefault();
+  const form = e.target;
+  const type = form['rec-type'].value === 'income' ? 'income' : 'expense';
+  const category = form['rec-category'].value.trim() || (type === 'income' ? 'Зарплата' : 'Інше');
+  const rawAmt = form['rec-amount'].value.trim().replace(',', '.').replace(/[^0-9.]/g, '');
+  const amount = parseFloat(rawAmt);
+  const day = Math.min(31, Math.max(1, parseInt(form['rec-day'].value, 10) || 1));
+  const comment = form['rec-comment'].value.trim();
+  const asPending = form['rec-pending'] ? form['rec-pending'].checked : false;
+  if (!amount || amount <= 0) { showToast('❌ Введіть суму більше нуля'); return; }
+  recurringItems.unshift({
+    id: 'rec_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+    type,
+    category,
+    amount: Math.round(amount * 100) / 100,
+    day,
+    comment,
+    asPending,
+    lastAppliedMonth: null
+  });
+  saveRecurring();
+  closeModal();
+  render();
+  showToast(`🔁 Додано регулярну операцію «${category}»`);
+}
+
+function deleteRecurringItem(id) {
+  recurringItems = recurringItems.filter(r => r.id !== id);
+  saveRecurring();
+  render();
+  showToast('🗑️ Регулярний шаблон видалено');
+}
+
+function makeRecurringDateForMonth(mKey, day) {
+  const [y, m] = mKey.split('-').map(Number);
+  const lastDay = new Date(y, m, 0).getDate();
+  const safeDay = Math.min(lastDay, Math.max(1, day || 1));
+  return `${mKey}-${String(safeDay).padStart(2, '0')}`;
+}
+
+function applyRecurringItem(id, silent = false) {
+  const item = recurringItems.find(r => r.id === id);
+  if (!item) return false;
+  const mKey = monthKey(currentMonthDate());
+  if (item.lastAppliedMonth === mKey) {
+    if (!silent) showToast('ℹ️ Вже додано в цьому місяці');
+    return false;
+  }
+  const dateStr = makeRecurringDateForMonth(mKey, item.day);
+  const status = item.asPending ? 'pending' : 'confirmed';
+  const tx = {
+    id: Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+    type: item.type,
+    amount: item.amount,
+    category: item.category,
+    date: dateStr,
+    createdAt: dateStr,
+    plannedDate: status === 'pending' ? dateStr : null,
+    confirmedAt: status === 'confirmed' ? dateStr : null,
+    status,
+    comment: item.comment || 'Регулярний платіж',
+    recurringId: item.id,
+    isJob: false
+  };
+  if (status === 'confirmed') {
+    const sim = validateSimulatedState([tx, ...transactions]);
+    if (sim.wallet < 0) {
+      if (!silent) showToast(`❌ Недостатньо коштів у гаманці (буде ${fmt(sim.wallet)} грн)`);
+      return false;
+    }
+  }
+  transactions.unshift(tx);
+  item.lastAppliedMonth = mKey;
+  if (!silent) {
+    saveData();
+    saveRecurring();
+    render();
+    showToast(`✅ Додано «${item.category}» (${fmt(item.amount)} грн) за ${mKey}`);
+  }
+  return true;
+}
+
+function applyAllRecurringForMonth() {
+  const mKey = monthKey(currentMonthDate());
+  const due = recurringItems.filter(r => r.lastAppliedMonth !== mKey);
+  if (!due.length) { showToast('✅ Усі регулярні операції за місяць вже додано'); return; }
+  let added = 0;
+  for (const item of due) {
+    if (applyRecurringItem(item.id, true)) added++;
+  }
+  if (added > 0) {
+    saveData();
+    saveRecurring();
+    render();
+    showToast(`✅ Додано ${added} регулярних операцій за ${mKey}`);
+  } else {
+    showToast('⚠️ Не вдалося додати (перевірте баланс гаманця)');
+  }
+}
+
+const CHART_PALETTE = ['#f2685c', '#d4a24c', '#5b9bd9', '#4ade8a', '#a78bfa', '#38bdf8', '#fb923c', '#8b90a0'];
+
+function buildSixMonthBarChartHtml(endDate) {
+  const bars = [];
+  let maxVal = 0;
+  for (let i = 5; i >= 0; i--) {
+    const d = new Date(endDate.getFullYear(), endDate.getMonth() - i, 1);
+    const k = monthKey(d);
+    const list = txForMonth(k).filter(t => t.status !== 'pending');
+    const inc = list.filter(t => t.type === 'income' && !isDebtRefundTx(t) && !isParkingRefundTx(t)).reduce((s, t) => s + t.amount, 0);
+    const exp = list.filter(t => t.type === 'expense' && !isParkingExpenseTx(t) && !isDebtExpenseTx(t)).reduce((s, t) => s + t.amount, 0);
+    maxVal = Math.max(maxVal, inc, exp);
+    bars.push({ label: MONTHS_UK[d.getMonth()].slice(0, 3), inc, exp, isCurrent: i === 0 });
+  }
+  if (maxVal === 0) {
+    return `<div class="empty-state" style="padding:14px 4px;">Ще немає даних для графіка за останні 6 місяців</div>`;
+  }
+  const w = 360, h = 148, padL = 6, padR = 6, padT = 16, padB = 26;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const groupW = plotW / bars.length;
+  const barW = Math.min(18, groupW * 0.34);
+
+  const rects = bars.map((b, idx) => {
+    const cx = padL + groupW * idx + groupW / 2;
+    const incH = Math.max(b.inc > 0 ? 3 : 0, Math.round((b.inc / maxVal) * plotH));
+    const expH = Math.max(b.exp > 0 ? 3 : 0, Math.round((b.exp / maxVal) * plotH));
+    const baseY = padT + plotH;
+    return `
+      <g>
+        <rect x="${(cx - barW - 2).toFixed(1)}" y="${baseY - incH}" width="${barW}" height="${incH}" rx="4" fill="#4ade8a" opacity="${b.isCurrent ? '1' : '0.82'}"><title>${escapeHtml(b.label)} дохід: ${fmt(b.inc)} грн</title></rect>
+        <rect x="${(cx + 2).toFixed(1)}" y="${baseY - expH}" width="${barW}" height="${expH}" rx="4" fill="#f2685c" opacity="${b.isCurrent ? '1' : '0.82'}"><title>${escapeHtml(b.label)} витрата: ${fmt(b.exp)} грн</title></rect>
+        <text x="${cx.toFixed(1)}" y="${h - 8}" text-anchor="middle" fill="${b.isCurrent ? '#f2f3f5' : '#8b90a0'}" font-size="11" font-weight="${b.isCurrent ? '700' : '500'}" font-family="Sora, sans-serif">${escapeHtml(b.label)}</text>
+      </g>
+    `;
+  }).join('');
+
+  const rowsHtml = bars.map(b => `
+    <div style="display:flex; justify-content:space-between; font-size:12px; padding:4px 0; border-bottom:1px solid rgba(255,255,255,0.04);">
+      <span style="color:${b.isCurrent ? 'var(--text-primary)' : 'var(--text-secondary)'}; font-weight:${b.isCurrent ? '600' : '400'};">${escapeHtml(b.label)}</span>
+      <span><span style="color:var(--income)">+${fmt(b.inc)}</span> / <span style="color:var(--expense)">−${fmt(b.exp)}</span></span>
+      <span style="font-weight:600; color:${b.inc - b.exp >= 0 ? 'var(--income)' : 'var(--expense)'};">${b.inc - b.exp >= 0 ? '+' : ''}${fmt(b.inc - b.exp)}</span>
+    </div>
+  `).reverse().join('');
+
+  return `
+    <div class="chart-card">
+      <svg viewBox="0 0 ${w} ${h}" width="100%" style="display:block; max-height:175px;" role="img" aria-label="Графік доходів і витрат за 6 місяців">
+        <line x1="${padL}" y1="${padT + plotH}" x2="${w - padR}" y2="${padT + plotH}" stroke="#2b2f3b" stroke-width="1"/>
+        ${rects}
+      </svg>
+      <div class="chart-legend">
+        <span><span class="chart-dot" style="background:var(--income)"></span>Доходи</span>
+        <span><span class="chart-dot" style="background:var(--expense)"></span>Витрати</span>
+      </div>
+      <div style="margin-top:10px; padding-top:8px; border-top:1px dashed var(--stroke);">
+        ${rowsHtml}
+      </div>
+    </div>
+  `;
+}
+
+function buildExpenseDonutHtml(groups, total) {
+  if (!groups.length || total <= 0) return '';
+  const top = groups.slice(0, 6);
+  const restSum = groups.slice(6).reduce((s, g) => s + g[1], 0);
+  const slices = restSum > 0 ? [...top, ['Інші', restSum]] : top;
+  const r = 42, circ = 2 * Math.PI * r;
+  let offset = 0;
+  const circles = slices.map(([cat, amt], idx) => {
+    const frac = amt / total;
+    const len = frac * circ;
+    const color = CHART_PALETTE[idx % CHART_PALETTE.length];
+    const el = `<circle cx="54" cy="54" r="${r}" fill="none" stroke="${color}" stroke-width="14" stroke-dasharray="${len.toFixed(2)} ${(circ - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 54 54)"><title>${escapeHtml(cat)}: ${fmt(amt)} грн</title></circle>`;
+    offset += len;
+    return el;
+  }).join('');
+  const legend = slices.map(([cat, amt], idx) => {
+    const color = CHART_PALETTE[idx % CHART_PALETTE.length];
+    const pct = Math.round((amt / total) * 100);
+    return `<div class="donut-leg-row"><span><span class="chart-dot" style="background:${color}"></span>${escapeHtml(cat)}</span><span style="color:var(--text-secondary); font-family:'Sora',sans-serif; font-weight:600;">${pct}%</span></div>`;
+  }).join('');
+  return `
+    <div class="chart-card">
+      <div class="donut-wrap">
+        <svg viewBox="0 0 108 108" width="108" height="108" style="flex-shrink:0;" role="img" aria-label="Структура витрат">
+          <circle cx="54" cy="54" r="${r}" fill="none" stroke="#232733" stroke-width="14"/>
+          ${circles}
+          <text x="54" y="52" text-anchor="middle" fill="#8b90a0" font-size="9">Всього</text>
+          <text x="54" y="64" text-anchor="middle" fill="#f2f3f5" font-size="11" font-weight="700" font-family="Sora, sans-serif">${fmt(total)}</text>
+        </svg>
+        <div class="donut-legend">${legend}</div>
+      </div>
+    </div>
+  `;
 }
 
 function groupSum(list) {
@@ -3635,6 +3921,53 @@ function render() {
       </section>
 
       <section class="list-section">
+        <button type="button" class="dropdown-header ${showChartPanel ? 'open' : ''}" onclick="toggleChartPanel()">
+          <div class="dropdown-title-wrap">
+            <span class="dropdown-title">📊 Динаміка за 6 місяців</span>
+          </div>
+          <div class="dropdown-right">
+            <span class="dropdown-chevron">▼</span>
+          </div>
+        </button>
+        ${showChartPanel ? buildSixMonthBarChartHtml(now) : ''}
+      </section>
+
+      <section class="list-section">
+        <button type="button" class="dropdown-header ${showRecurringPanel ? 'open' : ''}" onclick="toggleRecurringPanel()">
+          <div class="dropdown-title-wrap">
+            <span class="dropdown-title">🔁 Регулярні платежі</span>
+            ${recurringItems.length ? `<span class="dropdown-count">(${recurringItems.filter(r => r.lastAppliedMonth !== key).length} до оплати)</span>` : ''}
+          </div>
+          <div class="dropdown-right">
+            <span class="dropdown-chevron">▼</span>
+          </div>
+        </button>
+        ${showRecurringPanel ? `
+          <div class="list-item">
+            <div style="display:flex; gap:8px; margin-bottom:${recurringItems.length ? '8px' : '0'};">
+              <button type="button" class="backup-btn" style="color:var(--accent); border-color:var(--accent);" onclick="openAddRecurringModal()">+ Новий шаблон</button>
+              ${recurringItems.some(r => r.lastAppliedMonth !== key) ? `<button type="button" class="backup-btn" style="color:var(--income); border-color:rgba(74,222,138,0.35);" onclick="applyAllRecurringForMonth()">➕ Додати всі за ${escapeHtml(MONTHS_UK[now.getMonth()])}</button>` : ''}
+            </div>
+            ${recurringItems.length ? recurringItems.map(r => {
+              const applied = r.lastAppliedMonth === key;
+              return `
+                <div class="rec-row">
+                  <div style="min-width:0;">
+                    <div style="font-size:14px; font-weight:500;">${iconFor(r.category)} ${escapeHtml(r.category)} <span class="rec-badge ${applied ? 'done' : 'due'}">${applied ? '✓ Додано' : `${r.day}-го`}</span></div>
+                    <div style="font-size:12px; color:var(--text-tertiary);">${r.type === 'income' ? '+' : '−'}${fmt(r.amount)} грн${r.comment ? ` • ${escapeHtml(r.comment)}` : ''}${r.asPending ? ' • план' : ''}</div>
+                  </div>
+                  <div style="display:flex; gap:6px; align-items:center; flex-shrink:0;">
+                    ${!applied ? `<button type="button" class="chip" style="padding:5px 10px; font-size:12px; color:var(--income); border-color:rgba(74,222,138,0.4);" onclick="applyRecurringItem('${escapeHtml(r.id)}')">➕</button>` : ''}
+                    <button type="button" class="tx-btn" onclick="deleteRecurringItem('${escapeHtml(r.id)}')" title="Видалити шаблон">✕</button>
+                  </div>
+                </div>
+              `;
+            }).join('') : `<div class="empty-state" style="padding:12px 4px;">Додайте повторювані платежі (квартира, комунальні, підписки, зарплата), щоб вносити їх в один клік.</div>`}
+          </div>
+        ` : ''}
+      </section>
+
+      <section class="list-section">
         <button type="button" class="dropdown-header ${showIncomeCats ? 'open' : ''}" onclick="toggleIncomeCats()">
           <div class="dropdown-title-wrap">
             <span class="dropdown-title">Доходи за місяць</span>
@@ -3663,7 +3996,29 @@ function render() {
         </button>
     `;
     if (showExpenseCats) {
-      htmlStr += expenseGroups.length ? expenseGroups.map(([cat, amt]) => `<div class="list-item"><div class="list-item-top"><div class="list-item-name">${iconFor(cat)} ${escapeHtml(cat)}</div><div class="list-item-amount expense">${fmt(amt)} грн</div></div><div class="pct-label">${expense ? Math.round(amt / expense * 100) : 0}% від усіх витрат</div><div class="bar-track"><div class="bar-fill expense" style="width:${maxExpenseCat ? (amt / maxExpenseCat * 100) : 0}%"></div></div></div>`).join('') : '<div class="empty-state">Ще немає витрат за цей місяць</div>';
+      const hasBudgets = Object.keys(categoryBudgets).length > 0;
+      htmlStr += `<div style="display:flex; justify-content:flex-end; margin-bottom:8px;"><button type="button" class="backup-btn" style="flex:0; padding:6px 12px; font-size:12px; color:var(--accent); border-color:var(--accent);" onclick="openBudgetsModal()">🎯 ${hasBudgets ? 'Змінити ліміти' : 'Задати ліміти витрат'}</button></div>`;
+      if (expenseGroups.length) {
+        htmlStr += buildExpenseDonutHtml(expenseGroups, expense);
+        htmlStr += expenseGroups.map(([cat, amt]) => {
+          const limit = Number(categoryBudgets[cat]) || 0;
+          const sharePct = expense ? Math.round(amt / expense * 100) : 0;
+          let barWidth = maxExpenseCat ? (amt / maxExpenseCat * 100) : 0;
+          let barCls = 'expense';
+          let metaHtml = `<div class="pct-label">${sharePct}% від усіх витрат</div>`;
+          if (limit > 0) {
+            const bPct = Math.round((amt / limit) * 100);
+            barWidth = Math.min(100, bPct);
+            barCls = bPct > 100 ? 'over' : (bPct >= 80 ? 'warn' : 'income');
+            const statusCls = bPct > 100 ? 'over-txt' : (bPct >= 80 ? 'warn-txt' : '');
+            const statusTxt = bPct > 100 ? `Перевищено на ${fmt(amt - limit)} грн` : `Залишок: ${fmt(limit - amt)} грн`;
+            metaHtml = `<div class="budget-meta"><span>${sharePct}% витрат • ліміт ${fmt(limit)} грн</span><span class="${statusCls}">${bPct}% • ${statusTxt}</span></div>`;
+          }
+          return `<div class="list-item"><div class="list-item-top"><div class="list-item-name">${iconFor(cat)} ${escapeHtml(cat)}</div><div class="list-item-amount expense">${fmt(amt)} грн</div></div>${metaHtml}<div class="bar-track"><div class="bar-fill ${barCls}" style="width:${barWidth}%"></div></div></div>`;
+        }).join('');
+      } else {
+        htmlStr += '<div class="empty-state">Ще немає витрат за цей місяць</div>';
+      }
     }
     
     htmlStr += `
@@ -3772,6 +4127,83 @@ async function confirmRestoreBackup() {
 }
 
 function renderModal() {
+  if (modal.mode === 'setup_budgets') {
+    const expCats = customCategories.expense || [];
+    return `
+    <div class="overlay" onclick="if(event.target===this) closeModal()">
+      <div class="sheet" style="max-height:85vh; overflow-y:auto;">
+        <h3 class="sheet-title">🎯 Місячні ліміти витрат</h3>
+        <p style="font-size:13px; color:var(--text-secondary); margin:-8px 0 14px;">
+          Вкажіть бажаний ліміт на місяць для потрібних категорій. Залиште поле порожнім, щоб вимкнути ліміт.
+        </p>
+        <form onsubmit="submitBudgets(event)">
+          ${expCats.map(cat => `
+            <div class="field" style="display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px;">
+              <label style="margin:0; font-size:14px; color:var(--text-primary); flex:1;">${iconFor(cat)} ${escapeHtml(cat)}</label>
+              <input type="text" inputmode="decimal" data-budget-cat="${escapeHtml(cat)}" value="${categoryBudgets[cat] || ''}" placeholder="без ліміту" style="width:130px; padding:9px 11px; font-size:14px;">
+            </div>
+          `).join('')}
+          <div class="sheet-actions">
+            <button type="button" class="btn btn-cancel" onclick="closeModal()">Скасувати</button>
+            <button type="submit" class="btn btn-confirm edit">Зберегти</button>
+          </div>
+        </form>
+      </div>
+    </div>`;
+  }
+
+  if (modal.mode === 'recurring_add') {
+    const expCats = customCategories.expense || ['Інше'];
+    const incCats = customCategories.income || ['Зарплата'];
+    const allOpts = [...new Set([...expCats, ...incCats])];
+    return `
+    <div class="overlay" onclick="if(event.target===this) closeModal()">
+      <div class="sheet">
+        <h3 class="sheet-title">🔁 Нова регулярна операція</h3>
+        <form onsubmit="submitAddRecurring(event)">
+          <div class="field">
+            <label>Тип</label>
+            <select name="rec-type">
+              <option value="expense">− Витрата</option>
+              <option value="income">+ Дохід</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Категорія</label>
+            <input name="rec-category" list="rec-cat-list" type="text" placeholder="Напр: Квартира, Комунальні, Зарплата" required>
+            <datalist id="rec-cat-list">
+              ${allOpts.map(c => `<option value="${escapeHtml(c)}"></option>`).join('')}
+            </datalist>
+          </div>
+          <div style="display:flex; gap:10px;">
+            <div class="field" style="flex:1.2;">
+              <label>Сума, грн</label>
+              <input name="rec-amount" type="text" inputmode="decimal" placeholder="0" required autocomplete="off">
+            </div>
+            <div class="field" style="flex:0.8;">
+              <label>День місяця</label>
+              <input name="rec-day" type="number" min="1" max="31" value="1" required>
+            </div>
+          </div>
+          <div class="field">
+            <label>Коментар (необовʼязково)</label>
+            <input name="rec-comment" type="text" placeholder="Напр: Оренда / Netflix / Інтернет">
+          </div>
+          <div class="field">
+            <label class="field-checkbox">
+              <input type="checkbox" name="rec-pending">
+              <span>Додавати як очікувану операцію (план)</span>
+            </label>
+          </div>
+          <div class="sheet-actions">
+            <button type="button" class="btn btn-cancel" onclick="closeModal()">Скасувати</button>
+            <button type="submit" class="btn btn-confirm edit">Зберегти</button>
+          </div>
+        </form>
+      </div>
+    </div>`;
+  }
+
   if (modal.mode === 'restore_confirm') {
     const info = modal.info || { txCount: 0, assetCount: 0, savedAt: null };
     return `
